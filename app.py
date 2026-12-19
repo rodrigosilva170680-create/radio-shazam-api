@@ -98,47 +98,55 @@ def music_play(
     q: str = Query(..., description="Nome da musica/artista ou link direto")
 ):
     try:
-        # Se não for link HTTP, faz busca automática no YouTube
-        busca = q if q.startswith("http") else f"ytsearch1:{q}"
-
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "-f", "bestaudio/best",
-            "--print", "%(title)s\n%(webpage_url)s\n%(url)s",
-            busca,
-        ]
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=20
+        # Tenta primeiro YouTube (cliente android_vr, sem precisar de JS) e depois SoundCloud como fallback
+        tentativas = (
+            [[q, []]]
+            if q.startswith("http")
+            else [
+                [f"ytsearch1:{q}", ["--extractor-args", "youtube:player_client=android_vr"]],
+                [f"scsearch1:{q}", []],
+            ]
         )
 
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return {
-                "ok": False,
-                "erro": "Nao foi possivel encontrar a musica",
-                "detalhe": proc.stderr.strip(),
-            }
+        ultimo_erro = ""
+        for busca, extra_args in tentativas:
+            cmd = [
+                "yt-dlp",
+                "--no-playlist",
+                "--no-warnings",
+                *extra_args,
+                "-f", "bestaudio/best",
+                "--print", "%(title)s\n%(webpage_url)s\n%(url)s",
+                busca,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
 
-        linhas = proc.stdout.strip().splitlines()
-        titulo = linhas[0] if len(linhas) > 0 else q
-        webpage_url = linhas[1] if len(linhas) > 1 else ""
-        stream_url = linhas[2] if len(linhas) > 2 else ""
+            if proc.returncode == 0 and proc.stdout.strip():
+                linhas = proc.stdout.strip().splitlines()
+                titulo = linhas[0] if len(linhas) > 0 else q
+                webpage_url = linhas[1] if len(linhas) > 1 else ""
+                stream_url = linhas[2] if len(linhas) > 2 else ""
 
-        if not stream_url:
-            return {"ok": False, "erro": "URL de audio vazia"}
+                if stream_url:
+                    with state_lock:
+                        player_state["tocando"] = True
+                        player_state["titulo"] = titulo
+                        player_state["url_origem"] = webpage_url
+                        player_state["stream_url"] = stream_url
 
-        with state_lock:
-            player_state["tocando"] = True
-            player_state["titulo"] = titulo
-            player_state["url_origem"] = webpage_url
-            player_state["stream_url"] = stream_url
+                    return {
+                        "ok": True,
+                        "tocando": True,
+                        "titulo": titulo,
+                        "url_origem": webpage_url,
+                        "stream_mp3": "/music/stream.mp3",
+                    }
+            ultimo_erro = proc.stderr.strip()
 
         return {
-            "ok": True,
-            "tocando": True,
-            "titulo": titulo,
-            "url_origem": webpage_url,
-            "stream_mp3": "/music/stream.mp3",
+            "ok": False,
+            "erro": "Nao foi possivel extrair o audio",
+            "detalhe": ultimo_erro,
         }
 
     except Exception as e:
