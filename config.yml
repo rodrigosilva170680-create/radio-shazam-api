@@ -3,7 +3,8 @@ device_type: "speaker"
 audio_backend: "pipe"
 audio_output_pipe: "/tmp/spotify_audio.pcm"
 bitrate: 160
-zeroconf_enabled: false
+zeroconf:
+  enabled: false
 server:
   enabled: true
   address: "127.0.0.1"
