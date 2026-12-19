@@ -1,0 +1,10 @@
+device_name: "ESP32-S3 Jarvis"
+device_type: "speaker"
+audio_backend: "pipe"
+audio_output_pipe: "/tmp/spotify_audio.pcm"
+bitrate: 160
+zeroconf_enabled: false
+server:
+  enabled: true
+  address: "127.0.0.1"
+  port: 3678
