@@ -1,5 +1,6 @@
 import json
 import os
+import queue
 import subprocess
 import tempfile
 import threading
@@ -15,6 +16,44 @@ shazam = Shazam()
 PIPE_PATH = "/tmp/spotify_audio.pcm"
 LIBRESPOT_API = "http://127.0.0.1:3678"
 
+# Lista de filas para distribuir o stream MP3 em tempo real sem bloquear o pipe
+clientes_mp3 = set()
+clientes_lock = threading.Lock()
+
+
+def iniciar_broadcaster_mp3():
+    """Lê continuamente do PIPE_PATH via FFmpeg e distribui para quem estiver ouvindo (ou descarta se ninguém estiver conectado), evitando que o go-librespot trave no pipe."""
+    while True:
+        try:
+            ffmpeg_cmd = [
+                "ffmpeg",
+                "-f", "s16le",
+                "-ar", "44100",
+                "-ac", "2",
+                "-i", PIPE_PATH,
+                "-acodec", "libmp3lame",
+                "-b:a", "128k",
+                "-bufsize", "64k",
+                "-f", "mp3",
+                "pipe:1",
+            ]
+            proc = subprocess.Popen(
+                ffmpeg_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            while True:
+                chunk = proc.stdout.read(2048)
+                if not chunk:
+                    break
+                with clientes_lock:
+                    for q in list(clientes_mp3):
+                        if q.qsize() < 50:
+                            q.put(chunk)
+        except Exception as e:
+            print("Reiniciando broadcaster MP3:", e)
+        time.sleep(1)
+
 
 @app.on_event("startup")
 def startup_event():
@@ -22,7 +61,10 @@ def startup_event():
     if not os.path.exists(PIPE_PATH):
         os.mkfifo(PIPE_PATH)
 
-    # 2. Gera o /app/config/config.yml e /app/config/state.json
+    # 2. Inicia o leitor/broadcaster contínuo do pipe antes do go-librespot
+    threading.Thread(target=iniciar_broadcaster_mp3, daemon=True).start()
+
+    # 3. Gera o /app/config/config.yml e /app/config/state.json
     os.makedirs("/app/config", exist_ok=True)
     creds_env = os.environ.get("SPOTIFY_CREDENTIALS_JSON", "").strip()
 
@@ -60,7 +102,7 @@ def startup_event():
         except Exception as e:
             print("Erro ao ler SPOTIFY_CREDENTIALS_JSON:", e)
 
-    # 3. Inicia o motor go-librespot apontando para /app/config
+    # 4. Inicia o motor go-librespot apontando para /app/config
     def run_librespot():
         subprocess.Popen(["go-librespot", "--config_dir", "/app/config"])
 
@@ -76,7 +118,7 @@ def home():
         <body style="font-family: sans-serif; max-width: 600px; margin: 40px auto;">
             <h2>Servidor ShazamIO + Spotify Online!</h2>
             <p><b>Shazam:</b> <code>/identificar?url=URL_DA_RADIO</code></p>
-            <p><b>Stream Spotify (ESP32):</b> <code>/spotify/stream.mp3</code></p>
+            <p><b>Stream Spotify (ESP32):</b> <a href="/spotify/stream.mp3"><code>/spotify/stream.mp3</code></a></p>
             <p><b>Status / Tocando agora:</b> <a href="/spotify/nowplaying"><code>/spotify/nowplaying</code></a></p>
             <p><b>Controles:</b> <code>/spotify/play?uri=...</code> | <code>/spotify/playpause</code> | <code>/spotify/next</code> | <code>/spotify/prev</code></p>
         </body>
@@ -201,37 +243,22 @@ def spotify_prev():
 # ==========================================
 # 3. STREAM MP3 DO SPOTIFY PARA O ESP32-S3
 # ==========================================
-def gerar_stream_librespot():
-    ffmpeg_cmd = [
-        "ffmpeg",
-        "-f", "s16le",
-        "-ar", "44100",
-        "-ac", "2",
-        "-i", PIPE_PATH,
-        "-acodec", "libmp3lame",
-        "-b:a", "128k",
-        "-bufsize", "64k",
-        "-f", "mp3",
-        "pipe:1"
-    ]
-    proc = subprocess.Popen(
-        ffmpeg_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL
-    )
+def gerar_stream_cliente():
+    q = queue.Queue()
+    with clientes_lock:
+        clientes_mp3.add(q)
     try:
         while True:
-            chunk = proc.stdout.read(4096)
-            if not chunk:
-                break
+            chunk = q.get()
             yield chunk
     finally:
-        proc.kill()
+        with clientes_lock:
+            clientes_mp3.discard(q)
 
 
 @app.get("/spotify/stream.mp3")
 def spotify_stream():
     return StreamingResponse(
-        gerar_stream_librespot(),
+        gerar_stream_cliente(),
         media_type="audio/mpeg"
     )
