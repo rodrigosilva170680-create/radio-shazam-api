@@ -4,7 +4,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ffmpeg curl tar ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-# Baixa o binário oficial do go-librespot
+# Baixa o binário oficial do go-librespot para Linux x86_64
 RUN curl -L https://github.com/devgianlu/go-librespot/releases/latest/download/go-librespot_linux_x86_64.tar.gz -o /tmp/gl.tar.gz && \
     tar -xzf /tmp/gl.tar.gz -C /usr/local/bin go-librespot && \
     chmod +x /usr/local/bin/go-librespot && \
