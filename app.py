@@ -148,14 +148,15 @@ def spotify_nowplaying():
         if not r.text.strip():
             return {"ok": False, "tocando": False, "mensagem": "Nenhuma musica em reproducao no momento"}
         data = r.json()
-        track = data.get("track", {})
-        artistas = ", ".join(track.get("artist_names", []))
+        track = data.get("track") or {}
+        artistas = ", ".join(track.get("artist_names") or [])
         return {
             "ok": bool(track.get("name")),
             "tocando": not data.get("paused", True),
             "artista": artistas,
             "musica": track.get("name", ""),
             "album": track.get("album_name", ""),
+            "raw_status": data,
         }
     except Exception as e:
         return {"ok": False, "erro": str(e)}
@@ -164,8 +165,8 @@ def spotify_nowplaying():
 @app.get("/spotify/play")
 def spotify_play(uri: str = Query(..., description="URI do Spotify (ex: spotify:playlist:xxx)")):
     try:
-        r = requests.post(f"{LIBRESPOT_API}/player/play", json={"uri": uri}, timeout=3)
-        return {"ok": r.ok}
+        r = requests.post(f"{LIBRESPOT_API}/player/play", json={"uri": uri}, timeout=5)
+        return {"ok": r.ok, "status_code": r.status_code, "detalhe": r.text}
     except Exception as e:
         return {"ok": False, "erro": str(e)}
 
