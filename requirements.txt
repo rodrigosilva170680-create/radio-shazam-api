@@ -1,5 +1,4 @@
 fastapi
 uvicorn
 shazamio
-spotipy
-yt-dlp
+requests
