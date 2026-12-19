@@ -22,26 +22,42 @@ def startup_event():
     if not os.path.exists(PIPE_PATH):
         os.mkfifo(PIPE_PATH)
 
-    # 2. Grava state.json e credentials.json a partir da variável de ambiente do Render
+    # 2. Gera o /app/config/config.yml completo com as credenciais do Render
+    os.makedirs("/app/config", exist_ok=True)
     creds_env = os.environ.get("SPOTIFY_CREDENTIALS_JSON", "").strip()
+
+    config_lines = [
+        'device_name: "ESP32-S3 Jarvis"',
+        'device_type: "speaker"',
+        'audio_backend: "pipe"',
+        f'audio_output_pipe: "{PIPE_PATH}"',
+        'bitrate: 160',
+        'zeroconf_enabled: false',
+        'server:',
+        '  enabled: true',
+        '  address: "127.0.0.1"',
+        '  port: 3678',
+    ]
+
     if creds_env:
-        os.makedirs("/app/config", exist_ok=True)
-        with open("/app/config/credentials.json", "w") as f:
-            f.write(creds_env)
         try:
             data = json.loads(creds_env)
-            state_data = {
-                "credentials": {
-                    "username": data.get("username", ""),
-                    "data": data.get("credentials", ""),
-                }
-            }
-            with open("/app/config/state.json", "w") as f:
-                json.dump(state_data, f)
+            username = data.get("username", "")
+            cred_data = data.get("credentials", "")
+            config_lines.extend([
+                'credentials:',
+                '  type: "stored"',
+                '  stored:',
+                f'    username: "{username}"',
+                f'    data: "{cred_data}"',
+            ])
         except Exception as e:
-            print("Erro ao gerar state.json:", e)
+            print("Erro ao ler SPOTIFY_CREDENTIALS_JSON:", e)
 
-    # 3. Inicia o motor go-librespot em segundo plano
+    with open("/app/config/config.yml", "w") as f:
+        f.write("\n".join(config_lines) + "\n")
+
+    # 3. Inicia o motor go-librespot apontando para /app/config
     def run_librespot():
         subprocess.Popen(["go-librespot", "--config_dir", "/app/config"])
 
