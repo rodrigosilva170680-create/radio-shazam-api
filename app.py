@@ -2,6 +2,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import requests
 from fastapi import FastAPI, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
 from shazamio import Shazam
@@ -9,7 +10,6 @@ from shazamio import Shazam
 app = FastAPI(title="ESP32 Radio Shazam & Music API")
 shazam = Shazam()
 
-# Estado atual do player na nuvem
 player_state = {
     "tocando": False,
     "titulo": "",
@@ -25,7 +25,7 @@ def home():
     <html>
         <head><title>Radio Shazam & Music API</title></head>
         <body style="font-family: sans-serif; max-width: 650px; margin: 40px auto;">
-            <h2>Servidor ShazamIO + Music Player (yt-dlp) Online!</h2>
+            <h2>Servidor ShazamIO + Music Player Online!</h2>
             <p><b>1. Shazam (Rádios):</b> <code>/identificar?url=URL_DA_RADIO</code></p>
             <p><b>2. Tocar Música (Busca):</b> <code>/music/play?q=Metallica+Enter+Sandman</code></p>
             <p><b>3. Tocando Agora:</b> <a href="/music/nowplaying"><code>/music/nowplaying</code></a></p>
@@ -91,62 +91,92 @@ async def identificar(
 
 
 # ==========================================
-# 2. PLAYER DE MÚSICAS SOB DEMANDA (YT-DLP)
+# 2. BUSCA DE ÁUDIO SEM DRM (SOUNDCLOUD + AUDIUS)
 # ==========================================
+def buscar_soundcloud_sem_drm(termo: str):
+    cmd = [
+        "yt-dlp",
+        "--ignore-errors",
+        "--no-warnings",
+        "--max-downloads", "1",
+        "-f", "bestaudio/best",
+        "--print", "%(title)s\n%(webpage_url)s\n%(url)s",
+        f"scsearch5:{termo}",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+    linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
+    if len(linhas) >= 3 and linhas[2].startswith("http"):
+        return linhas[0], linhas[1], linhas[2]
+    return None
+
+
+def buscar_audius(termo: str):
+    try:
+        r = requests.get(
+            "https://discoveryprovider.audius.co/v1/tracks/search",
+            params={"query": termo, "app_name": "ESP32Jarvis"},
+            timeout=8,
+        )
+        if r.ok:
+            items = r.json().get("data") or []
+            if items:
+                faixa = items[0]
+                track_id = faixa.get("id")
+                titulo = f"{faixa.get('user', {}).get('name', '')} - {faixa.get('title', termo)}"
+                stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{track_id}/stream?app_name=ESP32Jarvis"
+                permalink = f"https://audius.co{faixa.get('permalink', '')}"
+                return titulo, permalink, stream_url
+    except Exception:
+        pass
+    return None
+
+
 @app.get("/music/play")
 def music_play(
     q: str = Query(..., description="Nome da musica/artista ou link direto")
 ):
     try:
-        # Tenta primeiro YouTube (cliente android_vr, sem precisar de JS) e depois SoundCloud como fallback
-        tentativas = (
-            [[q, []]]
-            if q.startswith("http")
-            else [
-                [f"ytsearch1:{q}", ["--extractor-args", "youtube:player_client=android_vr"]],
-                [f"scsearch1:{q}", []],
-            ]
-        )
+        resultado = None
 
-        ultimo_erro = ""
-        for busca, extra_args in tentativas:
+        if q.startswith("http"):
             cmd = [
                 "yt-dlp",
                 "--no-playlist",
                 "--no-warnings",
-                *extra_args,
                 "-f", "bestaudio/best",
                 "--print", "%(title)s\n%(webpage_url)s\n%(url)s",
-                busca,
+                q,
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
+            if len(linhas) >= 3:
+                resultado = (linhas[0], linhas[1], linhas[2])
+        else:
+            # 1º: Tenta SoundCloud saltando automaticamente faixas com DRM
+            resultado = buscar_soundcloud_sem_drm(q)
+            # 2º: Se não achar, tenta a API aberta da Audius
+            if not resultado:
+                resultado = buscar_audius(q)
 
-            if proc.returncode == 0 and proc.stdout.strip():
-                linhas = proc.stdout.strip().splitlines()
-                titulo = linhas[0] if len(linhas) > 0 else q
-                webpage_url = linhas[1] if len(linhas) > 1 else ""
-                stream_url = linhas[2] if len(linhas) > 2 else ""
+        if not resultado:
+            return {
+                "ok": False,
+                "erro": "Nao foi possivel encontrar stream sem DRM para esta musica",
+            }
 
-                if stream_url:
-                    with state_lock:
-                        player_state["tocando"] = True
-                        player_state["titulo"] = titulo
-                        player_state["url_origem"] = webpage_url
-                        player_state["stream_url"] = stream_url
-
-                    return {
-                        "ok": True,
-                        "tocando": True,
-                        "titulo": titulo,
-                        "url_origem": webpage_url,
-                        "stream_mp3": "/music/stream.mp3",
-                    }
-            ultimo_erro = proc.stderr.strip()
+        titulo, webpage_url, stream_url = resultado
+        with state_lock:
+            player_state["tocando"] = True
+            player_state["titulo"] = titulo
+            player_state["url_origem"] = webpage_url
+            player_state["stream_url"] = stream_url
 
         return {
-            "ok": False,
-            "erro": "Nao foi possivel extrair o audio",
-            "detalhe": ultimo_erro,
+            "ok": True,
+            "tocando": True,
+            "titulo": titulo,
+            "url_origem": webpage_url,
+            "stream_mp3": "/music/stream.mp3",
         }
 
     except Exception as e:
@@ -211,7 +241,6 @@ def gerar_stream_mp3(audio_url: str):
 def music_stream(
     q: str = Query(None, description="Opcional: busca e toca diretamente")
 ):
-    # Permite chamar /music/stream.mp3?q=Metallica+One direto pelo ESP32-S3!
     if q:
         res = music_play(q=q)
         if not res.get("ok"):
