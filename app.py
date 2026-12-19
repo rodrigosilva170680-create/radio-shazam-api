@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -21,12 +22,24 @@ def startup_event():
     if not os.path.exists(PIPE_PATH):
         os.mkfifo(PIPE_PATH)
 
-    # 2. Grava o credentials.json a partir da variável de ambiente do Render
+    # 2. Grava state.json e credentials.json a partir da variável de ambiente do Render
     creds_env = os.environ.get("SPOTIFY_CREDENTIALS_JSON", "").strip()
     if creds_env:
         os.makedirs("/app/config", exist_ok=True)
         with open("/app/config/credentials.json", "w") as f:
             f.write(creds_env)
+        try:
+            data = json.loads(creds_env)
+            state_data = {
+                "credentials": {
+                    "username": data.get("username", ""),
+                    "data": data.get("credentials", ""),
+                }
+            }
+            with open("/app/config/state.json", "w") as f:
+                json.dump(state_data, f)
+        except Exception as e:
+            print("Erro ao gerar state.json:", e)
 
     # 3. Inicia o motor go-librespot em segundo plano
     def run_librespot():
@@ -113,6 +126,8 @@ async def identificar(
 def spotify_nowplaying():
     try:
         r = requests.get(f"{LIBRESPOT_API}/status", timeout=2)
+        if not r.text.strip():
+            return {"ok": False, "tocando": False, "mensagem": "Nenhuma musica em reproducao no momento"}
         data = r.json()
         track = data.get("track", {})
         artistas = ", ".join(track.get("artist_names", []))
