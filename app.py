@@ -1,126 +1,36 @@
-import json
 import os
-import queue
 import subprocess
 import tempfile
 import threading
-import time
-import requests
 from fastapi import FastAPI, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
 from shazamio import Shazam
 
-app = FastAPI(title="ESP32 Radio Shazam & Spotify API")
+app = FastAPI(title="ESP32 Radio Shazam & Music API")
 shazam = Shazam()
 
-PIPE_PATH = "/tmp/spotify_audio.pcm"
-LIBRESPOT_API = "http://127.0.0.1:3678"
-
-# Lista de filas para distribuir o stream MP3 em tempo real sem bloquear o pipe
-clientes_mp3 = set()
-clientes_lock = threading.Lock()
-
-
-def iniciar_broadcaster_mp3():
-    """Lê continuamente do PIPE_PATH via FFmpeg e distribui para quem estiver ouvindo (ou descarta se ninguém estiver conectado), evitando que o go-librespot trave no pipe."""
-    while True:
-        try:
-            ffmpeg_cmd = [
-                "ffmpeg",
-                "-f", "s16le",
-                "-ar", "44100",
-                "-ac", "2",
-                "-i", PIPE_PATH,
-                "-acodec", "libmp3lame",
-                "-b:a", "128k",
-                "-bufsize", "64k",
-                "-f", "mp3",
-                "pipe:1",
-            ]
-            proc = subprocess.Popen(
-                ffmpeg_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
-            while True:
-                chunk = proc.stdout.read(2048)
-                if not chunk:
-                    break
-                with clientes_lock:
-                    for q in list(clientes_mp3):
-                        if q.qsize() < 50:
-                            q.put(chunk)
-        except Exception as e:
-            print("Reiniciando broadcaster MP3:", e)
-        time.sleep(1)
-
-
-@app.on_event("startup")
-def startup_event():
-    # 1. Garante que o pipe de áudio exista
-    if not os.path.exists(PIPE_PATH):
-        os.mkfifo(PIPE_PATH)
-
-    # 2. Inicia o leitor/broadcaster contínuo do pipe antes do go-librespot
-    threading.Thread(target=iniciar_broadcaster_mp3, daemon=True).start()
-
-    # 3. Gera o /app/config/config.yml e /app/config/state.json
-    os.makedirs("/app/config", exist_ok=True)
-    creds_env = os.environ.get("SPOTIFY_CREDENTIALS_JSON", "").strip()
-
-    config_lines = [
-        'device_name: "ESP32-S3 Jarvis"',
-        'device_type: "speaker"',
-        'audio_backend: "pipe"',
-        f'audio_output_pipe: "{PIPE_PATH}"',
-        'bitrate: 160',
-        'zeroconf_enabled: false',
-        'credentials:',
-        '  type: "zeroconf"',
-        '  zeroconf:',
-        '    persist_credentials: true',
-        'server:',
-        '  enabled: true',
-        '  address: "127.0.0.1"',
-        '  port: 3678',
-    ]
-
-    with open("/app/config/config.yml", "w") as f:
-        f.write("\n".join(config_lines) + "\n")
-
-    if creds_env:
-        try:
-            data = json.loads(creds_env)
-            state_data = {
-                "credentials": {
-                    "username": data.get("username", ""),
-                    "data": data.get("credentials", ""),
-                }
-            }
-            with open("/app/config/state.json", "w") as f:
-                json.dump(state_data, f)
-        except Exception as e:
-            print("Erro ao ler SPOTIFY_CREDENTIALS_JSON:", e)
-
-    # 4. Inicia o motor go-librespot apontando para /app/config
-    def run_librespot():
-        subprocess.Popen(["go-librespot", "--config_dir", "/app/config"])
-
-    threading.Thread(target=run_librespot, daemon=True).start()
-    time.sleep(2)
+# Estado atual do player na nuvem
+player_state = {
+    "tocando": False,
+    "titulo": "",
+    "url_origem": "",
+    "stream_url": "",
+}
+state_lock = threading.Lock()
 
 
 @app.get("/", response_class=HTMLResponse)
 def home():
     return """
     <html>
-        <head><title>Radio Shazam & Spotify API</title></head>
-        <body style="font-family: sans-serif; max-width: 600px; margin: 40px auto;">
-            <h2>Servidor ShazamIO + Spotify Online!</h2>
-            <p><b>Shazam:</b> <code>/identificar?url=URL_DA_RADIO</code></p>
-            <p><b>Stream Spotify (ESP32):</b> <a href="/spotify/stream.mp3"><code>/spotify/stream.mp3</code></a></p>
-            <p><b>Status / Tocando agora:</b> <a href="/spotify/nowplaying"><code>/spotify/nowplaying</code></a></p>
-            <p><b>Controles:</b> <code>/spotify/play?uri=...</code> | <code>/spotify/playpause</code> | <code>/spotify/next</code> | <code>/spotify/prev</code></p>
+        <head><title>Radio Shazam & Music API</title></head>
+        <body style="font-family: sans-serif; max-width: 650px; margin: 40px auto;">
+            <h2>Servidor ShazamIO + Music Player (yt-dlp) Online!</h2>
+            <p><b>1. Shazam (Rádios):</b> <code>/identificar?url=URL_DA_RADIO</code></p>
+            <p><b>2. Tocar Música (Busca):</b> <code>/music/play?q=Metallica+Enter+Sandman</code></p>
+            <p><b>3. Tocando Agora:</b> <a href="/music/nowplaying"><code>/music/nowplaying</code></a></p>
+            <p><b>4. Stream MP3 (ESP32-S3):</b> <a href="/music/stream.mp3"><code>/music/stream.mp3</code></a></p>
+            <p><b>5. Parar:</b> <a href="/music/stop"><code>/music/stop</code></a></p>
         </body>
     </html>
     """
@@ -181,84 +91,131 @@ async def identificar(
 
 
 # ==========================================
-# 2. CONTROLES E STATUS DO SPOTIFY
+# 2. PLAYER DE MÚSICAS SOB DEMANDA (YT-DLP)
 # ==========================================
-@app.get("/spotify/nowplaying")
-def spotify_nowplaying():
+@app.get("/music/play")
+def music_play(
+    q: str = Query(..., description="Nome da musica/artista ou link direto")
+):
     try:
-        r = requests.get(f"{LIBRESPOT_API}/status", timeout=2)
-        if not r.text.strip():
-            return {"ok": False, "tocando": False, "mensagem": "Nenhuma musica em reproducao no momento"}
-        data = r.json()
-        track = data.get("track") or {}
-        artistas = ", ".join(track.get("artist_names") or [])
+        # Se não for link HTTP, faz busca automática no YouTube
+        busca = q if q.startswith("http") else f"ytsearch1:{q}"
+
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "-f", "bestaudio/best",
+            "--print", "%(title)s\n%(webpage_url)s\n%(url)s",
+            busca,
+        ]
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=20
+        )
+
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {
+                "ok": False,
+                "erro": "Nao foi possivel encontrar a musica",
+                "detalhe": proc.stderr.strip(),
+            }
+
+        linhas = proc.stdout.strip().splitlines()
+        titulo = linhas[0] if len(linhas) > 0 else q
+        webpage_url = linhas[1] if len(linhas) > 1 else ""
+        stream_url = linhas[2] if len(linhas) > 2 else ""
+
+        if not stream_url:
+            return {"ok": False, "erro": "URL de audio vazia"}
+
+        with state_lock:
+            player_state["tocando"] = True
+            player_state["titulo"] = titulo
+            player_state["url_origem"] = webpage_url
+            player_state["stream_url"] = stream_url
+
         return {
-            "ok": bool(track.get("name")),
-            "tocando": not data.get("paused", True),
-            "artista": artistas,
-            "musica": track.get("name", ""),
-            "album": track.get("album_name", ""),
-            "raw_status": data,
+            "ok": True,
+            "tocando": True,
+            "titulo": titulo,
+            "url_origem": webpage_url,
+            "stream_mp3": "/music/stream.mp3",
         }
+
     except Exception as e:
         return {"ok": False, "erro": str(e)}
 
 
-@app.get("/spotify/play")
-def spotify_play(uri: str = Query(..., description="URI do Spotify (ex: spotify:playlist:xxx)")):
-    try:
-        r = requests.post(f"{LIBRESPOT_API}/player/play", json={"uri": uri}, timeout=5)
-        return {"ok": r.ok, "status_code": r.status_code, "detalhe": r.text}
-    except Exception as e:
-        return {"ok": False, "erro": str(e)}
+@app.get("/music/nowplaying")
+def music_nowplaying():
+    with state_lock:
+        return {
+            "ok": player_state["tocando"],
+            "tocando": player_state["tocando"],
+            "titulo": player_state["titulo"],
+            "url_origem": player_state["url_origem"],
+        }
 
 
-@app.get("/spotify/playpause")
-def spotify_playpause():
-    try:
-        r = requests.post(f"{LIBRESPOT_API}/player/playpause", timeout=2)
-        return {"ok": r.ok}
-    except Exception as e:
-        return {"ok": False, "erro": str(e)}
-
-
-@app.get("/spotify/next")
-def spotify_next():
-    try:
-        r = requests.post(f"{LIBRESPOT_API}/player/next", timeout=2)
-        return {"ok": r.ok}
-    except Exception as e:
-        return {"ok": False, "erro": str(e)}
-
-
-@app.get("/spotify/prev")
-def spotify_prev():
-    try:
-        r = requests.post(f"{LIBRESPOT_API}/player/prev", timeout=2)
-        return {"ok": r.ok}
-    except Exception as e:
-        return {"ok": False, "erro": str(e)}
+@app.get("/music/stop")
+def music_stop():
+    with state_lock:
+        player_state["tocando"] = False
+        player_state["titulo"] = ""
+        player_state["url_origem"] = ""
+        player_state["stream_url"] = ""
+    return {"ok": True, "tocando": False}
 
 
 # ==========================================
-# 3. STREAM MP3 DO SPOTIFY PARA O ESP32-S3
+# 3. STREAM MP3 EM TEMPO REAL PARA O ESP32-S3
 # ==========================================
-def gerar_stream_cliente():
-    q = queue.Queue()
-    with clientes_lock:
-        clientes_mp3.add(q)
+def gerar_stream_mp3(audio_url: str):
+    ffmpeg_cmd = [
+        "ffmpeg",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "5",
+        "-i", audio_url,
+        "-vn",
+        "-acodec", "libmp3lame",
+        "-ar", "44100",
+        "-ac", "2",
+        "-b:a", "128k",
+        "-f", "mp3",
+        "pipe:1",
+    ]
+    proc = subprocess.Popen(
+        ffmpeg_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
     try:
         while True:
-            chunk = q.get()
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
             yield chunk
     finally:
-        with clientes_lock:
-            clientes_mp3.discard(q)
+        proc.kill()
 
 
-@app.get("/spotify/stream.mp3")
-def spotify_stream():
+@app.get("/music/stream.mp3")
+def music_stream(
+    q: str = Query(None, description="Opcional: busca e toca diretamente")
+):
+    # Permite chamar /music/stream.mp3?q=Metallica+One direto pelo ESP32-S3!
+    if q:
+        res = music_play(q=q)
+        if not res.get("ok"):
+            return res
+
+    with state_lock:
+        stream_url = player_state["stream_url"]
+
+    if not stream_url:
+        return {"ok": False, "erro": "Nenhuma musica selecionada. Use /music/play?q=..."}
+
     return StreamingResponse(
-        gerar_stream_cliente(),
-        media_type="audio/mpeg"
+        gerar_stream_mp3(stream_url),
+        media_type="audio/mpeg",
     )
