@@ -22,7 +22,7 @@ def startup_event():
     if not os.path.exists(PIPE_PATH):
         os.mkfifo(PIPE_PATH)
 
-    # 2. Gera o /app/config/config.yml completo com as credenciais do Render
+    # 2. Gera o /app/config/config.yml e /app/config/state.json
     os.makedirs("/app/config", exist_ok=True)
     creds_env = os.environ.get("SPOTIFY_CREDENTIALS_JSON", "").strip()
 
@@ -33,29 +33,32 @@ def startup_event():
         f'audio_output_pipe: "{PIPE_PATH}"',
         'bitrate: 160',
         'zeroconf_enabled: false',
+        'credentials:',
+        '  type: "zeroconf"',
+        '  zeroconf:',
+        '    persist_credentials: true',
         'server:',
         '  enabled: true',
         '  address: "127.0.0.1"',
         '  port: 3678',
     ]
 
+    with open("/app/config/config.yml", "w") as f:
+        f.write("\n".join(config_lines) + "\n")
+
     if creds_env:
         try:
             data = json.loads(creds_env)
-            username = data.get("username", "")
-            cred_data = data.get("credentials", "")
-            config_lines.extend([
-                'credentials:',
-                '  type: "stored"',
-                '  stored:',
-                f'    username: "{username}"',
-                f'    data: "{cred_data}"',
-            ])
+            state_data = {
+                "credentials": {
+                    "username": data.get("username", ""),
+                    "data": data.get("credentials", ""),
+                }
+            }
+            with open("/app/config/state.json", "w") as f:
+                json.dump(state_data, f)
         except Exception as e:
             print("Erro ao ler SPOTIFY_CREDENTIALS_JSON:", e)
-
-    with open("/app/config/config.yml", "w") as f:
-        f.write("\n".join(config_lines) + "\n")
 
     # 3. Inicia o motor go-librespot apontando para /app/config
     def run_librespot():
