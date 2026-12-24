@@ -69,7 +69,7 @@ async def identificar(url: str = Query(...)):
 
 
 # ==========================================
-# 2. FILTRO ANTI-REMIX & FONTES DE ÁUDIO
+# 2. FILTROS (ANTI-REMIX + ARTISTA/MÚSICA)
 # ==========================================
 def eh_versao_ruim(titulo: str, termo_busca: str) -> bool:
     t = titulo.lower()
@@ -84,6 +84,24 @@ def eh_versao_ruim(titulo: str, termo_busca: str) -> bool:
     return False
 
 
+def texto_bate_com_busca(termo_busca: str, titulo: str, artista: str = "") -> bool:
+    """Garante que pelo menos 60% das palavras importantes da busca batam no artista+titulo."""
+    ignorar = {"the", "a", "o", "de", "da", "do", "and", "of", "in", "ft", "feat", "with"}
+    palavras_busca = [
+        p.strip(" -_.,!?()[]").lower()
+        for p in termo_busca.split()
+        if len(p.strip(" -_.,!?()[]")) >= 2 and p.strip(" -_.,!?()[]").lower() not in ignorar
+    ]
+    alvo = f"{artista} {titulo}".lower()
+    if not palavras_busca:
+        return True
+    acertos = sum(1 for p in palavras_busca if p in alvo)
+    return (acertos / len(palavras_busca)) >= 0.6
+
+
+# ==========================================
+# 3. FONTES DE ÁUDIO (YT -> JIOSAAVN -> SC -> AUDIUS)
+# ==========================================
 def buscar_youtube_url(termo: str):
     """1) YouTube via yt-dlp (versao completa > 2 min, IPv4 forcado)."""
     cmd_ytdlp = [
@@ -103,7 +121,11 @@ def buscar_youtube_url(termo: str):
         for i in range(0, len(linhas) - 1, 2):
             titulo = linhas[i]
             url = linhas[i + 1]
-            if url.startswith("http") and not eh_versao_ruim(titulo, termo):
+            if (
+                url.startswith("http")
+                and not eh_versao_ruim(titulo, termo)
+                and texto_bate_com_busca(termo, titulo)
+            ):
                 return titulo, url
     except subprocess.TimeoutExpired:
         print(f"[YOUTUBE] Timeout para: {termo}")
@@ -121,14 +143,14 @@ def descriptografar_url_jiosaavn(enc_url: str) -> str:
 
 
 def buscar_jiosaavn(termo: str):
-    """2) JioSaavn (API aberta, rapida e boa para catalogo gringo original)."""
+    """2) JioSaavn (API aberta, rapida e conferindo ARTISTA + MUSICA)."""
     try:
         url = "https://www.jiosaavn.com/api.php"
         params = {
             "__call": "search.getResults",
             "q": termo,
             "p": 1,
-            "n": 5,
+            "n": 8,
             "_format": "json",
             "_marker": 0,
             "api_version": 4,
@@ -143,18 +165,29 @@ def buscar_jiosaavn(termo: str):
         for item in results:
             titulo = item.get("title") or termo
             more = item.get("more_info") or {}
+            artist_map = more.get("artistMap") or {}
+            primarios = [a.get("name", "") for a in (artist_map.get("primary_artists") or [])]
+            artista = ", ".join(primarios) or item.get("subtitle", "")
+
             enc_url = more.get("encrypted_media_url")
             duracao = int(more.get("duration") or 0)
-            if enc_url and duracao >= 120 and not eh_versao_ruim(titulo, termo):
+
+            if (
+                enc_url
+                and duracao >= 120
+                and not eh_versao_ruim(titulo, termo)
+                and texto_bate_com_busca(termo, titulo, artista)
+            ):
                 audio_url = descriptografar_url_jiosaavn(enc_url)
-                return titulo, audio_url
+                titulo_completo = f"{artista} - {titulo}" if artista else titulo
+                return titulo_completo, audio_url
     except Exception as e:
         print(f"[JIOSAAVN] Erro: {e}")
     return None
 
 
 def buscar_soundcloud_completo(termo: str):
-    """3) SoundCloud via yt-dlp (filtrando musicas completas > 2 min e sem remix)."""
+    """3) SoundCloud via yt-dlp (filtrando musicas completas > 2 min, sem remix e batendo busca)."""
     cmd = [
         "yt-dlp",
         "--ignore-errors",
@@ -171,7 +204,11 @@ def buscar_soundcloud_completo(termo: str):
         for i in range(0, len(linhas) - 1, 2):
             titulo = linhas[i]
             url = linhas[i + 1]
-            if url.startswith("http") and not eh_versao_ruim(titulo, termo):
+            if (
+                url.startswith("http")
+                and not eh_versao_ruim(titulo, termo)
+                and texto_bate_com_busca(termo, titulo)
+            ):
                 return titulo, url
     except Exception as e:
         print(f"[SOUNDCLOUD] Erro: {e}")
@@ -179,29 +216,36 @@ def buscar_soundcloud_completo(termo: str):
 
 
 def buscar_audius(termo: str):
-    """4) Audius (ultimo fallback, tambem filtrado > 2 min e sem remix)."""
+    """4) Audius (ultimo fallback, filtrado > 2 min, sem remix e batendo busca)."""
     try:
         r = requests.get(
             "https://discoveryprovider.audius.co/v1/tracks/search",
-            params={"query": termo, "app_name": "ESP32Jarvis", "limit": 5},
+            params={"query": termo, "app_name": "ESP32Jarvis", "limit": 6},
             timeout=8,
         )
         if r.ok:
             items = r.json().get("data") or []
             for faixa in items:
                 duracao = int(faixa.get("duration") or 0)
-                titulo = f"{faixa.get('user', {}).get('name', '')} - {faixa.get('title', termo)}"
+                artista = faixa.get("user", {}).get("name", "")
+                titulo_faixa = faixa.get("title", termo)
+                titulo_completo = f"{artista} - {titulo_faixa}" if artista else titulo_faixa
                 track_id = faixa.get("id")
-                if track_id and duracao >= 120 and not eh_versao_ruim(titulo, termo):
+                if (
+                    track_id
+                    and duracao >= 120
+                    and not eh_versao_ruim(titulo_completo, termo)
+                    and texto_bate_com_busca(termo, titulo_faixa, artista)
+                ):
                     stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{track_id}/stream?app_name=ESP32Jarvis"
-                    return titulo, stream_url
+                    return titulo_completo, stream_url
     except Exception as e:
         print(f"[AUDIUS] Erro: {e}")
     return None
 
 
 # ==========================================
-# 3. STREAM EM TEMPO REAL (/tocar) PARA O ESP32-S3
+# 4. STREAM EM TEMPO REAL (/tocar) PARA O ESP32-S3
 # ==========================================
 @app.get("/tocar")
 def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman")):
@@ -226,7 +270,7 @@ def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman"
     if not audio_url:
         return JSONResponse(
             status_code=404,
-            content={"erro": "Musica original completa nao encontrada em nenhuma fonte"},
+            content={"erro": "Musica original correspondente nao encontrada em nenhuma fonte"},
         )
 
     print(f"[TOCAR] Fonte={fonte} | Titulo={titulo_encontrado}")
@@ -266,7 +310,7 @@ def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman"
 
 
 # ==========================================
-# 4. CACHE / DOWNLOAD MP3 COMPLETO (/music/play e /music/stream.mp3)
+# 5. CACHE / DOWNLOAD MP3 COMPLETO (/music/play e /music/stream.mp3)
 # ==========================================
 def limpar_cache_tmp(manter_arquivo: str = ""):
     try:
