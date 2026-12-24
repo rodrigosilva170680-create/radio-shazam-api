@@ -69,7 +69,7 @@ async def identificar(url: str = Query(...)):
 
 
 # ==========================================
-# 2. FILTROS (ANTI-REMIX + ARTISTA/MÚSICA)
+# 2. FILTROS (ANTI-REMIX + BANDA 50% / MÚSICA 50%)
 # ==========================================
 def eh_versao_ruim(titulo: str, termo_busca: str) -> bool:
     t = titulo.lower()
@@ -84,26 +84,54 @@ def eh_versao_ruim(titulo: str, termo_busca: str) -> bool:
     return False
 
 
-def texto_bate_com_busca(termo_busca: str, titulo: str, artista: str = "") -> bool:
-    """Garante que pelo menos 50% das palavras importantes da busca batam no artista+titulo."""
+def _limpar_palavras(texto: str):
     ignorar = {"the", "a", "o", "de", "da", "do", "and", "of", "in", "ft", "feat", "with"}
-    palavras_busca = [
+    return [
         p.strip(" -_.,!?()[]").lower()
-        for p in termo_busca.split()
+        for p in texto.split()
         if len(p.strip(" -_.,!?()[]")) >= 2 and p.strip(" -_.,!?()[]").lower() not in ignorar
     ]
+
+
+def texto_bate_com_busca(termo_busca: str, titulo: str, artista: str = "") -> bool:
+    """
+    Se a busca tiver ' - ' (ex: 'Simon Webbe - No Worries'):
+      Exige pelo menos 50% de acerto na BANDA e pelo menos 50% na MUSICA.
+    Se nao tiver ' - ' (ex: 'simon webbe no worries'):
+      Exige pelo menos 75% das palavras batendo no conjunto artista+titulo.
+    """
     alvo = f"{artista} {titulo}".lower()
+
+    if " - " in termo_busca:
+        parte_banda, parte_musica = termo_busca.split(" - ", 1)
+        palavras_banda = _limpar_palavras(parte_banda)
+        palavras_musica = _limpar_palavras(parte_musica)
+
+        ok_banda = True
+        if palavras_banda:
+            acertos_banda = sum(1 for p in palavras_banda if p in alvo)
+            ok_banda = (acertos_banda / len(palavras_banda)) >= 0.5
+
+        ok_musica = True
+        if palavras_musica:
+            acertos_musica = sum(1 for p in palavras_musica if p in titulo.lower())
+            ok_musica = (acertos_musica / len(palavras_musica)) >= 0.5
+
+        return ok_banda and ok_musica
+
+    # Fallback quando a busca vem sem " - "
+    palavras_busca = _limpar_palavras(termo_busca)
     if not palavras_busca:
         return True
     acertos = sum(1 for p in palavras_busca if p in alvo)
-    return (acertos / len(palavras_busca)) >= 0.5
+    return (acertos / len(palavras_busca)) >= 0.75
 
 
 # ==========================================
 # 3. FONTES DE ÁUDIO (SC -> JIOSAAVN -> YT -> AUDIUS)
 # ==========================================
 def buscar_soundcloud_completo(termo: str):
-    """1) SoundCloud via yt-dlp (filtrando musicas completas > 2 min, sem remix e batendo busca)."""
+    """1) SoundCloud via yt-dlp (filtrando > 2 min, sem remix e conferindo ARTISTA + TITULO)."""
     cmd = [
         "yt-dlp",
         "--ignore-errors",
@@ -111,21 +139,23 @@ def buscar_soundcloud_completo(termo: str):
         "--force-ipv4",
         "--match-filter", "duration > 120 & duration < 900",
         "-f", "bestaudio/best",
-        "--print", "%(title)s\n%(url)s",
-        f"scsearch6:{termo}",
+        "--print", "%(uploader)s\n%(title)s\n%(url)s",
+        f"scsearch8:{termo}",
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
         linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
-        for i in range(0, len(linhas) - 1, 2):
-            titulo = linhas[i]
-            url = linhas[i + 1]
+        for i in range(0, len(linhas) - 2, 3):
+            artista = linhas[i]
+            titulo = linhas[i + 1]
+            url = linhas[i + 2]
             if (
                 url.startswith("http")
                 and not eh_versao_ruim(titulo, termo)
-                and texto_bate_com_busca(termo, titulo)
+                and texto_bate_com_busca(termo, titulo, artista)
             ):
-                return titulo, url
+                titulo_completo = f"{artista} - {titulo}" if artista else titulo
+                return titulo_completo, url
     except Exception as e:
         print(f"[SOUNDCLOUD] Erro: {e}")
     return None
@@ -193,19 +223,20 @@ def buscar_youtube_url(termo: str):
         "--extractor-args", "youtube:player_client=android,ios",
         "--match-filter", "duration > 120 & duration < 900",
         "-f", "bestaudio[ext=m4a]/bestaudio/best",
-        "--print", "%(title)s\n%(url)s",
+        "--print", "%(uploader)s\n%(title)s\n%(url)s",
         f"ytsearch3:{termo} official audio",
     ]
     try:
         resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=12)
         linhas = [l.strip() for l in resultado.stdout.strip().splitlines() if l.strip()]
-        for i in range(0, len(linhas) - 1, 2):
-            titulo = linhas[i]
-            url = linhas[i + 1]
+        for i in range(0, len(linhas) - 2, 3):
+            artista = linhas[i]
+            titulo = linhas[i + 1]
+            url = linhas[i + 2]
             if (
                 url.startswith("http")
                 and not eh_versao_ruim(titulo, termo)
-                and texto_bate_com_busca(termo, titulo)
+                and texto_bate_com_busca(termo, titulo, artista)
             ):
                 return titulo, url
     except subprocess.TimeoutExpired:
