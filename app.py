@@ -67,49 +67,41 @@ async def identificar(url: str = Query(...)):
 
 
 # ==========================================
-# 2. BUSCA DE ÁUDIO (YOUTUBE + FALLBACKS)
+# 2. BUSCA DE ÁUDIO (YOUTUBE + SOUNDCLOUD FILTRADO)
 # ==========================================
-def buscar_audius(termo: str):
-    """Fallback rapido via API aberta do Audius (< 1s)."""
-    try:
-        r = requests.get(
-            "https://discoveryprovider.audius.co/v1/tracks/search",
-            params={"query": termo, "app_name": "ESP32Jarvis"},
-            timeout=8,
-        )
-        if r.ok:
-            items = r.json().get("data") or []
-            if items:
-                faixa = items[0]
-                track_id = faixa.get("id")
-                titulo = f"{faixa.get('user', {}).get('name', '')} - {faixa.get('title', termo)}"
-                stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{track_id}/stream?app_name=ESP32Jarvis"
-                return titulo, stream_url
-    except Exception:
-        pass
-    return None
+def eh_versao_ruim(titulo: str, termo_busca: str) -> bool:
+    t = titulo.lower()
+    q = termo_busca.lower()
+    bloqueadas = ["remix", "dance", "club", "techno", "house", "karaoke", "instrumental", "cover", "8d", "slowed", "sped up"]
+    for palavra in bloqueadas:
+        if palavra in t and palavra not in q:
+            return True
+    return False
 
 
 def buscar_soundcloud_completo(termo: str):
-    """Fallback via SoundCloud usando yt-dlp."""
+    """Fallback via SoundCloud filtrando musicas completas e sem remix."""
     cmd = [
         "yt-dlp",
         "--ignore-errors",
         "--no-warnings",
         "--force-ipv4",
-        "--match-filter", "duration > 110",
-        "--max-downloads", "1",
+        "--match-filter", "duration > 120 & duration < 900",
         "-f", "bestaudio/best",
         "--print", "%(title)s\n%(url)s",
-        f"scsearch8:{termo}",
+        f"scsearch6:{termo}",
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
         linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
-        if len(linhas) >= 2 and linhas[1].startswith("http"):
-            return linhas[0], linhas[1]
-    except Exception:
-        pass
+        # Le em pares: titulo, url
+        for i in range(0, len(linhas) - 1, 2):
+            titulo = linhas[i]
+            url = linhas[i + 1]
+            if url.startswith("http") and not eh_versao_ruim(titulo, termo):
+                return titulo, url
+    except Exception as e:
+        print(f"[SOUNDCLOUD] Erro: {e}")
     return None
 
 
@@ -119,43 +111,49 @@ def buscar_soundcloud_completo(termo: str):
 @app.get("/tocar")
 def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman")):
     audio_url = ""
+    fonte = ""
+    titulo_encontrado = q
 
-    # 1. Tenta YouTube primeiro (IPv4 forcado, formato leve e timeout maior)
+    # 1. Tenta YouTube primeiro (versao completa > 2 min, IPv4 forcado)
     cmd_ytdlp = [
         "yt-dlp",
         "--no-playlist",
         "--force-ipv4",
         "--no-warnings",
         "--extractor-args", "youtube:player_client=android,ios",
+        "--match-filter", "duration > 120 & duration < 900",
         "-f", "bestaudio[ext=m4a]/bestaudio/best",
-        "-g",
-        f"ytsearch1:{q}",
+        "--print", "%(title)s\n%(url)s",
+        f"ytsearch3:{q} official audio",
     ]
     try:
         resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=35)
-        audio_url = resultado.stdout.strip().splitlines()[0] if resultado.stdout.strip() else ""
+        linhas = [l.strip() for l in resultado.stdout.strip().splitlines() if l.strip()]
+        for i in range(0, len(linhas) - 1, 2):
+            if linhas[i + 1].startswith("http") and not eh_versao_ruim(linhas[i], q):
+                titulo_encontrado = linhas[i]
+                audio_url = linhas[i + 1]
+                fonte = "youtube"
+                break
     except subprocess.TimeoutExpired:
         print(f"[TOCAR] YouTube deu timeout para: {q}")
     except Exception as e:
         print(f"[TOCAR] Erro YouTube: {e}")
 
-    # 2. Fallback automatico: Audius
-    if not audio_url:
-        aud = buscar_audius(q)
-        if aud:
-            _, audio_url = aud
-
-    # 3. Fallback automatico: SoundCloud
+    # 2. Fallback direto para SoundCloud (pulando o Audius que so tem remix!)
     if not audio_url:
         sc = buscar_soundcloud_completo(q)
         if sc:
-            _, audio_url = sc
+            titulo_encontrado, audio_url = sc
+            fonte = "soundcloud"
 
     if not audio_url:
         return JSONResponse(
             status_code=404,
-            content={"erro": "Musica nao encontrada ou YouTube demorou demais"},
+            content={"erro": "Musica original completa nao encontrada"},
         )
+
+    print(f"[TOCAR] Fonte={fonte} | Titulo={titulo_encontrado}")
 
     cmd_ffmpeg = [
         "ffmpeg",
@@ -184,8 +182,11 @@ def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman"
         finally:
             proc.terminate()
 
-    return StreamingResponse(gerar_stream(), media_type="audio/mpeg")
-
+    headers = {
+        "X-Fonte": fonte,
+        "X-Titulo": titulo_encontrado[:80],
+    }
+    return StreamingResponse(gerar_stream(), media_type="audio/mpeg", headers=headers)
 
 # ==========================================
 # 4. CACHE / DOWNLOAD MP3 COMPLETO (/music/play e /music/stream.mp3)
