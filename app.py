@@ -69,7 +69,7 @@ async def identificar(url: str = Query(...)):
 
 
 # ==========================================
-# 2. FILTROS (ANTI-REMIX + BANDA 50% / MÚSICA 50%)
+# 2. FILTROS (ANTI-REMIX + 3 NÍVEIS DE PRECISÃO)
 # ==========================================
 def eh_versao_ruim(titulo: str, termo_busca: str) -> bool:
     t = titulo.lower()
@@ -88,50 +88,55 @@ def _limpar_palavras(texto: str):
     ignorar = {"the", "a", "o", "de", "da", "do", "and", "of", "in", "ft", "feat", "with"}
     return [
         p.strip(" -_.,!?()[]").lower()
-        for p in texto.split()
+        for p in texto.replace("_", " ").split()
         if len(p.strip(" -_.,!?()[]")) >= 2 and p.strip(" -_.,!?()[]").lower() not in ignorar
     ]
 
 
-def texto_bate_com_busca(termo_busca: str, titulo: str, artista: str = "") -> bool:
+def texto_bate_nivel(termo_busca: str, titulo: str, artista: str, nivel: int) -> bool:
     """
-    Se a busca tiver ' - ' (ex: 'Simon Webbe - No Worries'):
-      Exige pelo menos 50% de acerto na BANDA e pelo menos 50% na MUSICA.
-    Se nao tiver ' - ' (ex: 'simon webbe no worries'):
-      Exige pelo menos 75% das palavras batendo no conjunto artista+titulo.
+    Nivel 1: 100% da banda + 100% da musica (exato)
+    Nivel 2: 100% da banda + >= 50% da musica
+    Nivel 3: >= 50% da banda + >= 50% da musica
     """
-    alvo = f"{artista} {titulo}".lower()
+    alvo = f"{artista} {titulo}".replace("_", " ").lower()
+    titulo_limpo = titulo.replace("_", " ").lower()
 
     if " - " in termo_busca:
         parte_banda, parte_musica = termo_busca.split(" - ", 1)
-        palavras_banda = _limpar_palavras(parte_banda)
-        palavras_musica = _limpar_palavras(parte_musica)
+        p_banda = _limpar_palavras(parte_banda)
+        p_musica = _limpar_palavras(parte_musica)
 
-        ok_banda = True
-        if palavras_banda:
-            acertos_banda = sum(1 for p in palavras_banda if p in alvo)
-            ok_banda = (acertos_banda / len(palavras_banda)) >= 0.5
+        taxa_banda = (sum(1 for p in p_banda if p in alvo) / len(p_banda)) if p_banda else 1.0
+        taxa_musica = (sum(1 for p in p_musica if p in titulo_limpo) / len(p_musica)) if p_musica else 1.0
 
-        ok_musica = True
-        if palavras_musica:
-            acertos_musica = sum(1 for p in palavras_musica if p in titulo.lower())
-            ok_musica = (acertos_musica / len(palavras_musica)) >= 0.5
+        if nivel == 1:
+            return taxa_banda == 1.0 and taxa_musica == 1.0
+        elif nivel == 2:
+            return taxa_banda == 1.0 and taxa_musica >= 0.5
+        else:
+            return taxa_banda >= 0.5 and taxa_musica >= 0.5
 
-        return ok_banda and ok_musica
-
-    # Fallback quando a busca vem sem " - "
-    palavras_busca = _limpar_palavras(termo_busca)
-    if not palavras_busca:
+    # Fallback quando a busca vem sem " - " (ex: ?q=simon+webbe+no+worries)
+    p_busca = _limpar_palavras(termo_busca)
+    if not p_busca:
         return True
-    acertos = sum(1 for p in palavras_busca if p in alvo)
-    return (acertos / len(palavras_busca)) >= 0.75
+    taxa_total = sum(1 for p in p_busca if p in alvo) / len(p_busca)
+
+    if nivel == 1:
+        return taxa_total == 1.0
+    elif nivel == 2:
+        return taxa_total >= 0.75
+    else:
+        return taxa_total >= 0.5
 
 
 # ==========================================
-# 3. FONTES DE ÁUDIO (SC -> JIOSAAVN -> YT -> AUDIUS)
+# 3. COLETA DE CANDIDATOS (SEM DUPLICAR CHAMADAS)
 # ==========================================
-def buscar_soundcloud_completo(termo: str):
-    """1) SoundCloud via yt-dlp (filtrando > 2 min, sem remix e conferindo ARTISTA + TITULO)."""
+def coletar_soundcloud(termo: str):
+    """Retorna lista de (fonte, artista, titulo, url) do SoundCloud."""
+    candidatos = []
     cmd = [
         "yt-dlp",
         "--ignore-errors",
@@ -140,37 +145,30 @@ def buscar_soundcloud_completo(termo: str):
         "--match-filter", "duration > 120 & duration < 900",
         "-f", "bestaudio/best",
         "--print", "%(uploader)s\n%(title)s\n%(url)s",
-        f"scsearch8:{termo}",
+        f"scsearch10:{termo}",
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
         linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
         for i in range(0, len(linhas) - 2, 3):
-            artista = linhas[i]
-            titulo = linhas[i + 1]
-            url = linhas[i + 2]
-            if (
-                url.startswith("http")
-                and not eh_versao_ruim(titulo, termo)
-                and texto_bate_com_busca(termo, titulo, artista)
-            ):
-                titulo_completo = f"{artista} - {titulo}" if artista else titulo
-                return titulo_completo, url
+            artista, titulo, url = linhas[i], linhas[i + 1], linhas[i + 2]
+            if url.startswith("http") and not eh_versao_ruim(titulo, termo):
+                candidatos.append(("soundcloud", artista, titulo, url))
     except Exception as e:
         print(f"[SOUNDCLOUD] Erro: {e}")
-    return None
+    return candidatos
 
 
 def descriptografar_url_jiosaavn(enc_url: str) -> str:
-    """Descriptografa a URL de audio da CDN do JioSaavn (DES-ECB)."""
     cipher = des(b"38346591", ECB, b"\x00" * 8, pad=None, padmode=PAD_PKCS5)
     enc_bytes = base64.b64decode(enc_url.strip())
     dec_url = cipher.decrypt(enc_bytes).decode("utf-8")
     return dec_url.replace("_96.mp4", "_160.mp4").replace("_320.mp4", "_160.mp4")
 
 
-def buscar_jiosaavn(termo: str):
-    """2) JioSaavn (API aberta, rapida e conferindo ARTISTA + MUSICA)."""
+def coletar_jiosaavn(termo: str):
+    """Retorna lista de (fonte, artista, titulo, url) do JioSaavn."""
+    candidatos = []
     try:
         url = "https://www.jiosaavn.com/api.php"
         params = {
@@ -183,38 +181,29 @@ def buscar_jiosaavn(termo: str):
             "api_version": 4,
             "ctx": "web6dot0",
         }
-        headers = {"User-Agent": "Mozilla/5.0"}
-        r = requests.get(url, params=params, headers=headers, timeout=8)
+        r = requests.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
         if not r.ok:
-            return None
+            return candidatos
 
-        results = r.json().get("results") or []
-        for item in results:
+        for item in (r.json().get("results") or []):
             titulo = item.get("title") or termo
             more = item.get("more_info") or {}
             artist_map = more.get("artistMap") or {}
             primarios = [a.get("name", "") for a in (artist_map.get("primary_artists") or [])]
             artista = ", ".join(primarios) or item.get("subtitle", "")
-
             enc_url = more.get("encrypted_media_url")
             duracao = int(more.get("duration") or 0)
-
-            if (
-                enc_url
-                and duracao >= 120
-                and not eh_versao_ruim(titulo, termo)
-                and texto_bate_com_busca(termo, titulo, artista)
-            ):
+            if enc_url and duracao >= 120 and not eh_versao_ruim(titulo, termo):
                 audio_url = descriptografar_url_jiosaavn(enc_url)
-                titulo_completo = f"{artista} - {titulo}" if artista else titulo
-                return titulo_completo, audio_url
+                candidatos.append(("jiosaavn", artista, titulo, audio_url))
     except Exception as e:
         print(f"[JIOSAAVN] Erro: {e}")
-    return None
+    return candidatos
 
 
-def buscar_youtube_url(termo: str):
-    """3) YouTube via yt-dlp com timeout curto (12s) para nao travar o ESP32-S3."""
+def coletar_youtube(termo: str):
+    """Retorna lista de (fonte, artista, titulo, url) do YouTube (timeout curto 12s)."""
+    candidatos = []
     cmd_ytdlp = [
         "yt-dlp",
         "--no-playlist",
@@ -224,30 +213,25 @@ def buscar_youtube_url(termo: str):
         "--match-filter", "duration > 120 & duration < 900",
         "-f", "bestaudio[ext=m4a]/bestaudio/best",
         "--print", "%(uploader)s\n%(title)s\n%(url)s",
-        f"ytsearch3:{termo} official audio",
+        f"ytsearch4:{termo} official audio",
     ]
     try:
         resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=12)
         linhas = [l.strip() for l in resultado.stdout.strip().splitlines() if l.strip()]
         for i in range(0, len(linhas) - 2, 3):
-            artista = linhas[i]
-            titulo = linhas[i + 1]
-            url = linhas[i + 2]
-            if (
-                url.startswith("http")
-                and not eh_versao_ruim(titulo, termo)
-                and texto_bate_com_busca(termo, titulo, artista)
-            ):
-                return titulo, url
+            artista, titulo, url = linhas[i], linhas[i + 1], linhas[i + 2]
+            if url.startswith("http") and not eh_versao_ruim(titulo, termo):
+                candidatos.append(("youtube", artista, titulo, url))
     except subprocess.TimeoutExpired:
         print(f"[YOUTUBE] Timeout (12s) para: {termo}")
     except Exception as e:
         print(f"[YOUTUBE] Erro: {e}")
-    return None
+    return candidatos
 
 
-def buscar_audius(termo: str):
-    """4) Audius (ultimo fallback, filtrado > 2 min, sem remix e batendo busca)."""
+def coletar_audius(termo: str):
+    """Retorna lista de (fonte, artista, titulo, url) do Audius."""
+    candidatos = []
     try:
         r = requests.get(
             "https://discoveryprovider.audius.co/v1/tracks/search",
@@ -255,23 +239,44 @@ def buscar_audius(termo: str):
             timeout=8,
         )
         if r.ok:
-            items = r.json().get("data") or []
-            for faixa in items:
+            for faixa in (r.json().get("data") or []):
                 duracao = int(faixa.get("duration") or 0)
                 artista = faixa.get("user", {}).get("name", "")
                 titulo_faixa = faixa.get("title", termo)
-                titulo_completo = f"{artista} - {titulo_faixa}" if artista else titulo_faixa
                 track_id = faixa.get("id")
-                if (
-                    track_id
-                    and duracao >= 120
-                    and not eh_versao_ruim(titulo_completo, termo)
-                    and texto_bate_com_busca(termo, titulo_faixa, artista)
-                ):
+                if track_id and duracao >= 120 and not eh_versao_ruim(f"{artista} {titulo_faixa}", termo):
                     stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{track_id}/stream?app_name=ESP32Jarvis"
-                    return titulo_completo, stream_url
+                    candidatos.append(("audius", artista, titulo_faixa, stream_url))
     except Exception as e:
         print(f"[AUDIUS] Erro: {e}")
+    return candidatos
+
+
+def buscar_melhor_faixa(termo: str):
+    """
+    1) Coleta candidatos em todos os sites (ordem: SoundCloud -> JioSaavn -> YouTube -> Audius),
+       retornando imediatamente se achar Nivel 1 (100% exato).
+    2) Se nenhum site tiver Nivel 1, tenta Nivel 2 (100% banda + 50% musica).
+    3) Por fim, tenta Nivel 3 (50% banda + 50% musica).
+    """
+    coletores = [coletar_soundcloud, coletar_jiosaavn, coletar_youtube, coletar_audius]
+    todos_candidatos = []
+
+    for coletor in coletores:
+        lista = coletor(termo)
+        for cand in lista:
+            fonte, artista, titulo, url = cand
+            if texto_bate_nivel(termo, titulo, artista, nivel=1):
+                titulo_completo = f"{artista} - {titulo}" if artista else titulo
+                return fonte, titulo_completo, url, 1
+        todos_candidatos.extend(lista)
+
+    for nivel in (2, 3):
+        for fonte, artista, titulo, url in todos_candidatos:
+            if texto_bate_nivel(termo, titulo, artista, nivel=nivel):
+                titulo_completo = f"{artista} - {titulo}" if artista else titulo
+                return fonte, titulo_completo, url, nivel
+
     return None
 
 
@@ -280,31 +285,15 @@ def buscar_audius(termo: str):
 # ==========================================
 @app.get("/tocar")
 def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman")):
-    fontes = [
-        ("soundcloud", buscar_soundcloud_completo),
-        ("jiosaavn", buscar_jiosaavn),
-        ("youtube", buscar_youtube_url),
-        ("audius", buscar_audius),
-    ]
-
-    fonte = ""
-    titulo_encontrado = q
-    audio_url = ""
-
-    for nome_fonte, func_busca in fontes:
-        res = func_busca(q)
-        if res:
-            titulo_encontrado, audio_url = res
-            fonte = nome_fonte
-            break
-
-    if not audio_url:
+    resultado = buscar_melhor_faixa(q)
+    if not resultado:
         return JSONResponse(
             status_code=404,
             content={"erro": "Musica original correspondente nao encontrada em nenhuma fonte"},
         )
 
-    print(f"[TOCAR] Fonte={fonte} | Titulo={titulo_encontrado}")
+    fonte, titulo_encontrado, audio_url, nivel = resultado
+    print(f"[TOCAR] Fonte={fonte} | Nivel={nivel} | Titulo={titulo_encontrado}")
 
     cmd_ffmpeg = [
         "ffmpeg",
@@ -335,6 +324,7 @@ def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman"
 
     headers = {
         "X-Fonte": fonte,
+        "X-Nivel": str(nivel),
         "X-Titulo": titulo_encontrado[:80],
     }
     return StreamingResponse(gerar_stream(), media_type="audio/mpeg", headers=headers)
@@ -386,13 +376,11 @@ def preparar_faixa_mp3(termo: str):
 
     limpar_cache_tmp(manter_arquivo=destino_mp3)
 
-    fontes = [buscar_soundcloud_completo, buscar_jiosaavn, buscar_youtube_url, buscar_audius]
-    for func_busca in fontes:
-        res = func_busca(termo)
-        if res:
-            titulo, stream_url = res
-            if converter_url_para_mp3(stream_url, destino_mp3):
-                return titulo, destino_mp3
+    resultado = buscar_melhor_faixa(termo)
+    if resultado:
+        _, titulo, stream_url, _ = resultado
+        if converter_url_para_mp3(stream_url, destino_mp3):
+            return titulo, destino_mp3
 
     return None
 
