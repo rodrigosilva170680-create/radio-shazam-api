@@ -69,13 +69,13 @@ async def identificar(url: str = Query(...)):
 
 
 # ==========================================
-# 2. FILTROS (ANTI-REMIX + 3 NÍVEIS DE PRECISÃO)
+# 2. FILTROS (REMIX LIBERADO + NÍVEL 1 E 2)
 # ==========================================
 def eh_versao_ruim(titulo: str, termo_busca: str) -> bool:
+    """Permite remixes, mas bloqueia apenas versoes karaoke/instrumental/alteradas."""
     t = titulo.lower()
     q = termo_busca.lower()
     bloqueadas = [
-        "remix", "dance", "club", "techno", "house",
         "karaoke", "instrumental", "cover", "8d", "slowed", "sped up",
     ]
     for palavra in bloqueadas:
@@ -97,7 +97,7 @@ def texto_bate_nivel(termo_busca: str, titulo: str, artista: str, nivel: int) ->
     """
     Nivel 1: 100% da banda + 100% da musica (exato)
     Nivel 2: 100% da banda + >= 50% da musica
-    Nivel 3: >= 50% da banda + >= 50% da musica
+    (Nivel 3 removido para nunca tocar outro artista com nome parecido)
     """
     alvo = f"{artista} {titulo}".replace("_", " ").lower()
     titulo_limpo = titulo.replace("_", " ").lower()
@@ -112,27 +112,19 @@ def texto_bate_nivel(termo_busca: str, titulo: str, artista: str, nivel: int) ->
 
         if nivel == 1:
             return taxa_banda == 1.0 and taxa_musica == 1.0
-        elif nivel == 2:
-            return taxa_banda == 1.0 and taxa_musica >= 0.5
         else:
-            return taxa_banda >= 0.5 and taxa_musica >= 0.5
+            return taxa_banda == 1.0 and taxa_musica >= 0.5
 
     # Fallback quando a busca vem sem " - " (ex: ?q=simon+webbe+no+worries)
     p_busca = _limpar_palavras(termo_busca)
     if not p_busca:
         return True
     taxa_total = sum(1 for p in p_busca if p in alvo) / len(p_busca)
-
-    if nivel == 1:
-        return taxa_total == 1.0
-    elif nivel == 2:
-        return taxa_total >= 0.75
-    else:
-        return taxa_total >= 0.5
+    return taxa_total == 1.0
 
 
 # ==========================================
-# 3. COLETA DE CANDIDATOS (SEM DUPLICAR CHAMADAS)
+# 3. COLETA DE CANDIDATOS (SC -> JIOSAAVN -> YT -> AUDIUS)
 # ==========================================
 def coletar_soundcloud(termo: str):
     """Retorna lista de (fonte, artista, titulo, url) do SoundCloud."""
@@ -254,10 +246,9 @@ def coletar_audius(termo: str):
 
 def buscar_melhor_faixa(termo: str):
     """
-    1) Coleta candidatos em todos os sites (ordem: SoundCloud -> JioSaavn -> YouTube -> Audius),
-       retornando imediatamente se achar Nivel 1 (100% exato).
-    2) Se nenhum site tiver Nivel 1, tenta Nivel 2 (100% banda + 50% musica).
-    3) Por fim, tenta Nivel 3 (50% banda + 50% musica).
+    1) Coleta candidatos em todos os sites (SoundCloud -> JioSaavn -> YouTube -> Audius),
+       retornando imediatamente se achar Nivel 1 (100% banda + 100% musica).
+    2) Se nenhum site tiver Nivel 1, tenta Nivel 2 (100% banda + >= 50% musica).
     """
     coletores = [coletar_soundcloud, coletar_jiosaavn, coletar_youtube, coletar_audius]
     todos_candidatos = []
@@ -271,11 +262,10 @@ def buscar_melhor_faixa(termo: str):
                 return fonte, titulo_completo, url, 1
         todos_candidatos.extend(lista)
 
-    for nivel in (2, 3):
-        for fonte, artista, titulo, url in todos_candidatos:
-            if texto_bate_nivel(termo, titulo, artista, nivel=nivel):
-                titulo_completo = f"{artista} - {titulo}" if artista else titulo
-                return fonte, titulo_completo, url, nivel
+    for fonte, artista, titulo, url in todos_candidatos:
+        if texto_bate_nivel(termo, titulo, artista, nivel=2):
+            titulo_completo = f"{artista} - {titulo}" if artista else titulo
+            return fonte, titulo_completo, url, 2
 
     return None
 
@@ -289,7 +279,7 @@ def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman"
     if not resultado:
         return JSONResponse(
             status_code=404,
-            content={"erro": "Musica original correspondente nao encontrada em nenhuma fonte"},
+            content={"erro": "Musica correspondente nao encontrada em nenhuma fonte"},
         )
 
     fonte, titulo_encontrado, audio_url, nivel = resultado
