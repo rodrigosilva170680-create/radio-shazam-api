@@ -18,16 +18,6 @@ player_state = {
 }
 state_lock = threading.Lock()
 
-# Cache das playlists carregadas da sua conta do Spotify
-spotify_cache = {
-    "playlists": [],  # lista de dicts: {"id": int, "spotify_id": str, "nome": str, "qtd": int}
-}
-
-SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
-SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
-SPOTIFY_REFRESH_TOKEN = os.environ.get("SPOTIFY_REFRESH_TOKEN", "").strip()
-SPOTIFY_USER_ID = os.environ.get("SPOTIFY_USER_ID", "").strip()
-
 
 @app.get("/", response_class=HTMLResponse)
 def home():
@@ -38,40 +28,6 @@ def home():
 def ping():
     """Rota leve para o ESP32-S3 manter o Render acordado (a cada 13 min)."""
     return {"status": "ok"}
-
-
-# ==========================================
-# 0. AUTENTICAÇÃO NA API OFICIAL DO SPOTIFY
-# ==========================================
-def obter_token_spotify():
-    if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
-        return None
-
-    try:
-        if SPOTIFY_REFRESH_TOKEN:
-            resp = requests.post(
-                "https://accounts.spotify.com/api/token",
-                data={
-                    "grant_type": "refresh_token",
-                    "refresh_token": SPOTIFY_REFRESH_TOKEN,
-                },
-                auth=(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET),
-                timeout=10,
-            )
-            if resp.ok:
-                return resp.json().get("access_token")
-
-        resp = requests.post(
-            "https://accounts.spotify.com/api/token",
-            data={"grant_type": "client_credentials"},
-            auth=(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET),
-            timeout=10,
-        )
-        if resp.ok:
-            return resp.json().get("access_token")
-    except Exception as e:
-        print(f"[ERRO TOKEN SPOTIFY] {e}")
-    return None
 
 
 # ==========================================
@@ -111,96 +67,50 @@ async def identificar(url: str = Query(...)):
 
 
 # ==========================================
-# 2. PLAYLISTS REAIS DO SPOTIFY
+# 2. BUSCA DE ÁUDIO (YOUTUBE + FALLBACKS)
 # ==========================================
-@app.get("/music/playlists")
-def get_playlists():
-    token = obter_token_spotify()
-    if not token:
-        return {
-            "ok": False,
-            "erro": "Configure SPOTIFY_CLIENT_ID e SPOTIFY_CLIENT_SECRET no Render",
-            "total": 0,
-            "playlists": [],
-        }
-
-    headers = {"Authorization": f"Bearer {token}"}
+def buscar_audius(termo: str):
+    """Fallback rapido via API aberta do Audius (< 1s)."""
     try:
-        if SPOTIFY_REFRESH_TOKEN:
-            url = "https://api.spotify.com/v1/me/playlists?limit=30"
-        elif SPOTIFY_USER_ID:
-            url = f"https://api.spotify.com/v1/users/{SPOTIFY_USER_ID}/playlists?limit=30"
-        else:
-            return {
-                "ok": False,
-                "erro": "Configure SPOTIFY_REFRESH_TOKEN ou SPOTIFY_USER_ID no Render",
-                "total": 0,
-                "playlists": [],
-            }
-
-        r = requests.get(url, headers=headers, timeout=10)
-        if not r.ok:
-            return {"ok": False, "erro": f"Spotify HTTP {r.status_code}", "total": 0, "playlists": []}
-
-        items = r.json().get("items") or []
-        lista_formatada = []
-        for idx, pl in enumerate(items):
-            if not pl:
-                continue
-            lista_formatada.append({
-                "id": idx,
-                "spotify_id": pl.get("id", ""),
-                "nome": pl.get("name", "Sem nome"),
-                "qtd": pl.get("tracks", {}).get("total", 0),
-            })
-
-        spotify_cache["playlists"] = lista_formatada
-        return {
-            "ok": True,
-            "total": len(lista_formatada),
-            "playlists": [{"id": p["id"], "nome": p["nome"], "qtd": p["qtd"]} for p in lista_formatada],
-        }
-    except Exception as e:
-        return {"ok": False, "erro": str(e), "total": 0, "playlists": []}
+        r = requests.get(
+            "https://discoveryprovider.audius.co/v1/tracks/search",
+            params={"query": termo, "app_name": "ESP32Jarvis"},
+            timeout=8,
+        )
+        if r.ok:
+            items = r.json().get("data") or []
+            if items:
+                faixa = items[0]
+                track_id = faixa.get("id")
+                titulo = f"{faixa.get('user', {}).get('name', '')} - {faixa.get('title', termo)}"
+                stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{track_id}/stream?app_name=ESP32Jarvis"
+                return titulo, stream_url
+    except Exception:
+        pass
+    return None
 
 
-@app.get("/music/playlist/{pl_id}")
-def get_playlist_tracks(pl_id: int):
-    if not spotify_cache["playlists"]:
-        get_playlists()
-
-    playlists = spotify_cache["playlists"]
-    if not (0 <= pl_id < len(playlists)):
-        return {"ok": False, "faixas": []}
-
-    pl_info = playlists[pl_id]
-    sp_id = pl_info["spotify_id"]
-
-    token = obter_token_spotify()
-    if not token:
-        return {"ok": False, "faixas": []}
-
+def buscar_soundcloud_completo(termo: str):
+    """Fallback via SoundCloud usando yt-dlp."""
+    cmd = [
+        "yt-dlp",
+        "--ignore-errors",
+        "--no-warnings",
+        "--force-ipv4",
+        "--match-filter", "duration > 110",
+        "--max-downloads", "1",
+        "-f", "bestaudio/best",
+        "--print", "%(title)s\n%(url)s",
+        f"scsearch8:{termo}",
+    ]
     try:
-        headers = {"Authorization": f"Bearer {token}"}
-        url = f"https://api.spotify.com/v1/playlists/{sp_id}/tracks?limit=50"
-        r = requests.get(url, headers=headers, timeout=10)
-        if not r.ok:
-            return {"ok": False, "faixas": []}
-
-        faixas = []
-        for item in r.json().get("items") or []:
-            track = item.get("track")
-            if not track:
-                continue
-            nome_musica = track.get("name", "").strip()
-            artistas = [a.get("name", "").strip() for a in (track.get("artists") or []) if a.get("name")]
-            artista_str = ", ".join(artistas)
-            if nome_musica:
-                faixas.append(f"{artista_str} - {nome_musica}" if artista_str else nome_musica)
-
-        return {"ok": True, "nome": pl_info["nome"], "faixas": faixas}
-    except Exception as e:
-        return {"ok": False, "erro": str(e), "faixas": []}
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
+        if len(linhas) >= 2 and linhas[1].startswith("http"):
+            return linhas[0], linhas[1]
+    except Exception:
+        pass
+    return None
 
 
 # ==========================================
@@ -208,24 +118,44 @@ def get_playlist_tracks(pl_id: int):
 # ==========================================
 @app.get("/tocar")
 def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman")):
+    audio_url = ""
+
+    # 1. Tenta YouTube primeiro (IPv4 forcado, formato leve e timeout maior)
     cmd_ytdlp = [
         "yt-dlp",
         "--no-playlist",
+        "--force-ipv4",
+        "--no-warnings",
         "--extractor-args", "youtube:player_client=android,ios",
-        "-f", "bestaudio/best",
+        "-f", "bestaudio[ext=m4a]/bestaudio/best",
         "-g",
         f"ytsearch1:{q}",
     ]
     try:
-        resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=20)
+        resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=35)
         audio_url = resultado.stdout.strip().splitlines()[0] if resultado.stdout.strip() else ""
-        if not audio_url:
-            return JSONResponse(
-                status_code=404,
-                content={"erro": "Musica nao encontrada ou bloqueada", "detalhe": resultado.stderr[:250]},
-            )
+    except subprocess.TimeoutExpired:
+        print(f"[TOCAR] YouTube deu timeout para: {q}")
     except Exception as e:
-        return JSONResponse(status_code=500, content={"erro": str(e)})
+        print(f"[TOCAR] Erro YouTube: {e}")
+
+    # 2. Fallback automatico: Audius
+    if not audio_url:
+        aud = buscar_audius(q)
+        if aud:
+            _, audio_url = aud
+
+    # 3. Fallback automatico: SoundCloud
+    if not audio_url:
+        sc = buscar_soundcloud_completo(q)
+        if sc:
+            _, audio_url = sc
+
+    if not audio_url:
+        return JSONResponse(
+            status_code=404,
+            content={"erro": "Musica nao encontrada ou YouTube demorou demais"},
+        )
 
     cmd_ffmpeg = [
         "ffmpeg",
@@ -282,6 +212,7 @@ def baixar_youtube_completo(termo: str, destino_mp3: str):
         "--ignore-errors",
         "--no-warnings",
         "--no-playlist",
+        "--force-ipv4",
         "--extractor-args", "youtube:player_client=android,ios",
         "--match-filter", "duration > 60 & duration < 900",
         "-f", "bestaudio/best",
@@ -297,44 +228,6 @@ def baixar_youtube_completo(termo: str, destino_mp3: str):
         linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
         titulo = linhas[0] if linhas else termo
         return titulo
-    return None
-
-
-def buscar_audius(termo: str):
-    try:
-        r = requests.get(
-            "https://discoveryprovider.audius.co/v1/tracks/search",
-            params={"query": termo, "app_name": "ESP32Jarvis"},
-            timeout=8,
-        )
-        if r.ok:
-            items = r.json().get("data") or []
-            if items:
-                faixa = items[0]
-                track_id = faixa.get("id")
-                titulo = f"{faixa.get('user', {}).get('name', '')} - {faixa.get('title', termo)}"
-                stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{track_id}/stream?app_name=ESP32Jarvis"
-                return titulo, stream_url
-    except Exception:
-        pass
-    return None
-
-
-def buscar_soundcloud_completo(termo: str):
-    cmd = [
-        "yt-dlp",
-        "--ignore-errors",
-        "--no-warnings",
-        "--match-filter", "duration > 110",
-        "--max-downloads", "1",
-        "-f", "bestaudio/best",
-        "--print", "%(title)s\n%(url)s",
-        f"scsearch8:{termo}",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-    linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
-    if len(linhas) >= 2 and linhas[1].startswith("http"):
-        return linhas[0], linhas[1]
     return None
 
 
