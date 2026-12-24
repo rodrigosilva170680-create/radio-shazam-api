@@ -5,25 +5,22 @@ import tempfile
 import threading
 import requests
 from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from shazamio import Shazam
 
-app = FastAPI(title="ESP32 Radio Shazam & Spotify API")
+app = FastAPI(title="ESP32 Radio Shazam & Playlist API")
 shazam = Shazam()
 
 player_state = {
     "tocando": False,
     "titulo": "",
-    "url_origem": "",
-    "stream_url": "",
     "mp3_path": "",
 }
 state_lock = threading.Lock()
 
 # Cache das playlists carregadas da sua conta do Spotify
 spotify_cache = {
-    "playlists": [],  # lista de dicts: {"id": str, "nome": str, "qtd": int}
-    "faixas_por_id": {},
+    "playlists": [],  # lista de dicts: {"id": int, "spotify_id": str, "nome": str, "qtd": int}
 }
 
 SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
@@ -34,15 +31,19 @@ SPOTIFY_USER_ID = os.environ.get("SPOTIFY_USER_ID", "").strip()
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return "<h2>Servidor ShazamIO + Spotify Real Online!</h2>"
+    return "<h2>Servidor ShazamIO + Playlist ESP32 Online!</h2>"
+
+
+@app.get("/ping")
+def ping():
+    """Rota leve para o ESP32-S3 manter o Render acordado (a cada 13 min)."""
+    return {"status": "ok"}
 
 
 # ==========================================
 # 0. AUTENTICAÇÃO NA API OFICIAL DO SPOTIFY
 # ==========================================
 def obter_token_spotify():
-    """Obtém Access Token do Spotify via Refresh Token (playlists privadas + públicas)
-    ou Client Credentials (playlists públicas do SPOTIFY_USER_ID)."""
     if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
         return None
 
@@ -60,7 +61,6 @@ def obter_token_spotify():
             if resp.ok:
                 return resp.json().get("access_token")
 
-        # Fallback: playlists públicas usando apenas Client ID + Secret + User ID
         resp = requests.post(
             "https://accounts.spotify.com/api/token",
             data={"grant_type": "client_credentials"},
@@ -111,11 +111,10 @@ async def identificar(url: str = Query(...)):
 
 
 # ==========================================
-# 2. PLAYLISTS REAIS DO SPOTIFY, AUTOCOMPLETE E BUSCA
+# 2. PLAYLISTS REAIS DO SPOTIFY
 # ==========================================
 @app.get("/music/playlists")
 def get_playlists():
-    """Busca as playlists reais da sua conta no Spotify."""
     token = obter_token_spotify()
     if not token:
         return {
@@ -167,7 +166,6 @@ def get_playlists():
 
 @app.get("/music/playlist/{pl_id}")
 def get_playlist_tracks(pl_id: int):
-    """Retorna as musicas ('Artista - Musica') da playlist real escolhida no Spotify."""
     if not spotify_cache["playlists"]:
         get_playlists()
 
@@ -205,53 +203,62 @@ def get_playlist_tracks(pl_id: int):
         return {"ok": False, "erro": str(e), "faixas": []}
 
 
-@app.get("/music/suggest")
-def music_suggest(q: str = Query(...)):
-    """Retorna sugestao de autocompletar rapida para o teclado do ESP32"""
-    termo = q.strip()
-    if len(termo) < 2:
-        return {"ok": False, "sugestao": ""}
+# ==========================================
+# 3. STREAM EM TEMPO REAL (/tocar) PARA O ESP32-S3
+# ==========================================
+@app.get("/tocar")
+def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman")):
+    cmd_ytdlp = [
+        "yt-dlp",
+        "--no-playlist",
+        "--extractor-args", "youtube:player_client=android,ios",
+        "-f", "bestaudio/best",
+        "-g",
+        f"ytsearch1:{q}",
+    ]
     try:
-        r = requests.get(
-            "https://discoveryprovider.audius.co/v1/tracks/search",
-            params={"query": termo, "app_name": "ESP32Jarvis", "limit": 1},
-            timeout=5,
-        )
-        if r.ok:
-            items = r.json().get("data") or []
-            if items:
-                artista = items[0].get("user", {}).get("name", "")
-                titulo = items[0].get("title", "")
-                sug = f"{artista} - {titulo}" if artista else titulo
-                return {"ok": True, "sugestao": sug[:40]}
-    except Exception:
-        pass
-    return {"ok": False, "sugestao": ""}
-
-
-@app.get("/music/search_list")
-def music_search_list(q: str = Query(...), limit: int = 10):
-    """Busca ate 10 faixas de uma banda/termo para tocar em sequencia no ESP32"""
-    try:
-        cmd = [
-            "yt-dlp",
-            "--ignore-errors",
-            "--no-warnings",
-            "--flat-playlist",
-            "--print", "%(title)s",
-            f"ytsearch{limit}:{q} official audio",
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        faixas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
-        if not faixas:
-            faixas = [q]
-        return {"ok": True, "faixas": faixas[:limit]}
+        resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=20)
+        audio_url = resultado.stdout.strip().splitlines()[0] if resultado.stdout.strip() else ""
+        if not audio_url:
+            return JSONResponse(
+                status_code=404,
+                content={"erro": "Musica nao encontrada ou bloqueada", "detalhe": resultado.stderr[:250]},
+            )
     except Exception as e:
-        return {"ok": True, "faixas": [q], "aviso": str(e)}
+        return JSONResponse(status_code=500, content={"erro": str(e)})
+
+    cmd_ffmpeg = [
+        "ffmpeg",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "5",
+        "-i", audio_url,
+        "-vn",
+        "-acodec", "libmp3lame",
+        "-ab", "128k",
+        "-ar", "44100",
+        "-ac", "2",
+        "-f", "mp3",
+        "pipe:1",
+    ]
+
+    proc = subprocess.Popen(cmd_ffmpeg, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def gerar_stream():
+        try:
+            while True:
+                chunk = proc.stdout.read(8192)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            proc.terminate()
+
+    return StreamingResponse(gerar_stream(), media_type="audio/mpeg")
 
 
 # ==========================================
-# 3. EXTRAÇÃO COMPLETA E STREAM MP3 (SEM CORTES)
+# 4. CACHE / DOWNLOAD MP3 COMPLETO (/music/play e /music/stream.mp3)
 # ==========================================
 def limpar_cache_tmp(manter_arquivo: str = ""):
     try:
@@ -275,21 +282,21 @@ def baixar_youtube_completo(termo: str, destino_mp3: str):
         "--ignore-errors",
         "--no-warnings",
         "--no-playlist",
+        "--extractor-args", "youtube:player_client=android,ios",
         "--match-filter", "duration > 60 & duration < 900",
         "-f", "bestaudio/best",
         "-x",
         "--audio-format", "mp3",
         "--audio-quality", "128K",
-        "--print", "after_move:%(title)s\n%(webpage_url)s",
+        "--print", "after_move:%(title)s",
         "-o", template_saida,
         f"ytsearch3:{termo} audio",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
     if os.path.exists(destino_mp3) and os.path.getsize(destino_mp3) > 50000:
         linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
-        titulo = linhas[0] if len(linhas) >= 1 else termo
-        webpage_url = linhas[1] if len(linhas) >= 2 else ""
-        return titulo, webpage_url
+        titulo = linhas[0] if linhas else termo
+        return titulo
     return None
 
 
@@ -307,8 +314,7 @@ def buscar_audius(termo: str):
                 track_id = faixa.get("id")
                 titulo = f"{faixa.get('user', {}).get('name', '')} - {faixa.get('title', termo)}"
                 stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{track_id}/stream?app_name=ESP32Jarvis"
-                permalink = f"https://audius.co{faixa.get('permalink', '')}"
-                return titulo, permalink, stream_url
+                return titulo, stream_url
     except Exception:
         pass
     return None
@@ -322,13 +328,13 @@ def buscar_soundcloud_completo(termo: str):
         "--match-filter", "duration > 110",
         "--max-downloads", "1",
         "-f", "bestaudio/best",
-        "--print", "%(title)s\n%(webpage_url)s\n%(url)s",
+        "--print", "%(title)s\n%(url)s",
         f"scsearch8:{termo}",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
     linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
-    if len(linhas) >= 3 and linhas[2].startswith("http"):
-        return linhas[0], linhas[1], linhas[2]
+    if len(linhas) >= 2 and linhas[1].startswith("http"):
+        return linhas[0], linhas[1]
     return None
 
 
@@ -356,20 +362,19 @@ def preparar_faixa_mp3(termo: str):
     destino_mp3 = f"/tmp/esp32_track_{track_hash}.mp3"
 
     if os.path.exists(destino_mp3) and os.path.getsize(destino_mp3) > 50000:
-        return termo, "", destino_mp3
+        return termo, destino_mp3
 
     limpar_cache_tmp(manter_arquivo=destino_mp3)
 
-    yt_res = baixar_youtube_completo(termo, destino_mp3)
-    if yt_res:
-        titulo, webpage_url = yt_res
-        return titulo, webpage_url, destino_mp3
+    titulo_yt = baixar_youtube_completo(termo, destino_mp3)
+    if titulo_yt:
+        return titulo_yt, destino_mp3
 
     fallback = buscar_audius(termo) or buscar_soundcloud_completo(termo)
     if fallback:
-        titulo, webpage_url, stream_url = fallback
+        titulo, stream_url = fallback
         if converter_url_para_mp3(stream_url, destino_mp3):
-            return titulo, webpage_url, destino_mp3
+            return titulo, destino_mp3
 
     return None
 
@@ -381,12 +386,10 @@ def music_play(q: str = Query(...)):
         if not resultado:
             return {"ok": False, "erro": "Nao foi possivel baixar a faixa completa"}
 
-        titulo, webpage_url, mp3_path = resultado
+        titulo, mp3_path = resultado
         with state_lock:
             player_state["tocando"] = True
             player_state["titulo"] = titulo
-            player_state["url_origem"] = webpage_url
-            player_state["stream_url"] = ""
             player_state["mp3_path"] = mp3_path
 
         return {"ok": True, "tocando": True, "titulo": titulo, "stream_mp3": "/music/stream.mp3"}
