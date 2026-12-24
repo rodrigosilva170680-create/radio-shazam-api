@@ -85,7 +85,7 @@ def eh_versao_ruim(titulo: str, termo_busca: str) -> bool:
 
 
 def texto_bate_com_busca(termo_busca: str, titulo: str, artista: str = "") -> bool:
-    """Garante que pelo menos 60% das palavras importantes da busca batam no artista+titulo."""
+    """Garante que pelo menos 50% das palavras importantes da busca batam no artista+titulo."""
     ignorar = {"the", "a", "o", "de", "da", "do", "and", "of", "in", "ft", "feat", "with"}
     palavras_busca = [
         p.strip(" -_.,!?()[]").lower()
@@ -96,28 +96,27 @@ def texto_bate_com_busca(termo_busca: str, titulo: str, artista: str = "") -> bo
     if not palavras_busca:
         return True
     acertos = sum(1 for p in palavras_busca if p in alvo)
-    return (acertos / len(palavras_busca)) >= 0.6
+    return (acertos / len(palavras_busca)) >= 0.5
 
 
 # ==========================================
-# 3. FONTES DE ÁUDIO (YT -> JIOSAAVN -> SC -> AUDIUS)
+# 3. FONTES DE ÁUDIO (SC -> JIOSAAVN -> YT -> AUDIUS)
 # ==========================================
-def buscar_youtube_url(termo: str):
-    """1) YouTube via yt-dlp (versao completa > 2 min, IPv4 forcado)."""
-    cmd_ytdlp = [
+def buscar_soundcloud_completo(termo: str):
+    """1) SoundCloud via yt-dlp (filtrando musicas completas > 2 min, sem remix e batendo busca)."""
+    cmd = [
         "yt-dlp",
-        "--no-playlist",
-        "--force-ipv4",
+        "--ignore-errors",
         "--no-warnings",
-        "--extractor-args", "youtube:player_client=android,ios",
+        "--force-ipv4",
         "--match-filter", "duration > 120 & duration < 900",
-        "-f", "bestaudio[ext=m4a]/bestaudio/best",
+        "-f", "bestaudio/best",
         "--print", "%(title)s\n%(url)s",
-        f"ytsearch3:{termo} official audio",
+        f"scsearch6:{termo}",
     ]
     try:
-        resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=35)
-        linhas = [l.strip() for l in resultado.stdout.strip().splitlines() if l.strip()]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
         for i in range(0, len(linhas) - 1, 2):
             titulo = linhas[i]
             url = linhas[i + 1]
@@ -127,10 +126,8 @@ def buscar_youtube_url(termo: str):
                 and texto_bate_com_busca(termo, titulo)
             ):
                 return titulo, url
-    except subprocess.TimeoutExpired:
-        print(f"[YOUTUBE] Timeout para: {termo}")
     except Exception as e:
-        print(f"[YOUTUBE] Erro: {e}")
+        print(f"[SOUNDCLOUD] Erro: {e}")
     return None
 
 
@@ -186,21 +183,22 @@ def buscar_jiosaavn(termo: str):
     return None
 
 
-def buscar_soundcloud_completo(termo: str):
-    """3) SoundCloud via yt-dlp (filtrando musicas completas > 2 min, sem remix e batendo busca)."""
-    cmd = [
+def buscar_youtube_url(termo: str):
+    """3) YouTube via yt-dlp com timeout curto (12s) para nao travar o ESP32-S3."""
+    cmd_ytdlp = [
         "yt-dlp",
-        "--ignore-errors",
-        "--no-warnings",
+        "--no-playlist",
         "--force-ipv4",
+        "--no-warnings",
+        "--extractor-args", "youtube:player_client=android,ios",
         "--match-filter", "duration > 120 & duration < 900",
-        "-f", "bestaudio/best",
+        "-f", "bestaudio[ext=m4a]/bestaudio/best",
         "--print", "%(title)s\n%(url)s",
-        f"scsearch6:{termo}",
+        f"ytsearch3:{termo} official audio",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-        linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
+        resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=12)
+        linhas = [l.strip() for l in resultado.stdout.strip().splitlines() if l.strip()]
         for i in range(0, len(linhas) - 1, 2):
             titulo = linhas[i]
             url = linhas[i + 1]
@@ -210,8 +208,10 @@ def buscar_soundcloud_completo(termo: str):
                 and texto_bate_com_busca(termo, titulo)
             ):
                 return titulo, url
+    except subprocess.TimeoutExpired:
+        print(f"[YOUTUBE] Timeout (12s) para: {termo}")
     except Exception as e:
-        print(f"[SOUNDCLOUD] Erro: {e}")
+        print(f"[YOUTUBE] Erro: {e}")
     return None
 
 
@@ -250,9 +250,9 @@ def buscar_audius(termo: str):
 @app.get("/tocar")
 def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman")):
     fontes = [
-        ("youtube", buscar_youtube_url),
-        ("jiosaavn", buscar_jiosaavn),
         ("soundcloud", buscar_soundcloud_completo),
+        ("jiosaavn", buscar_jiosaavn),
+        ("youtube", buscar_youtube_url),
         ("audius", buscar_audius),
     ]
 
@@ -355,7 +355,7 @@ def preparar_faixa_mp3(termo: str):
 
     limpar_cache_tmp(manter_arquivo=destino_mp3)
 
-    fontes = [buscar_youtube_url, buscar_jiosaavn, buscar_soundcloud_completo, buscar_audius]
+    fontes = [buscar_soundcloud_completo, buscar_jiosaavn, buscar_youtube_url, buscar_audius]
     for func_busca in fontes:
         res = func_busca(termo)
         if res:
