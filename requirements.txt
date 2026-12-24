@@ -3,3 +3,4 @@ uvicorn
 shazamio
 requests
 yt-dlp
+pyDes
