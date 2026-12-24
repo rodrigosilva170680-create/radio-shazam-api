@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import os
 import subprocess
@@ -6,6 +7,7 @@ import threading
 import requests
 from fastapi import FastAPI, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from pyDes import des, ECB, PAD_PKCS5
 from shazamio import Shazam
 
 app = FastAPI(title="ESP32 Radio Shazam & Playlist API")
@@ -67,20 +69,92 @@ async def identificar(url: str = Query(...)):
 
 
 # ==========================================
-# 2. BUSCA DE ÁUDIO (YOUTUBE + SOUNDCLOUD FILTRADO)
+# 2. FILTRO ANTI-REMIX & FONTES DE ÁUDIO
 # ==========================================
 def eh_versao_ruim(titulo: str, termo_busca: str) -> bool:
     t = titulo.lower()
     q = termo_busca.lower()
-    bloqueadas = ["remix", "dance", "club", "techno", "house", "karaoke", "instrumental", "cover", "8d", "slowed", "sped up"]
+    bloqueadas = [
+        "remix", "dance", "club", "techno", "house",
+        "karaoke", "instrumental", "cover", "8d", "slowed", "sped up",
+    ]
     for palavra in bloqueadas:
         if palavra in t and palavra not in q:
             return True
     return False
 
 
+def buscar_youtube_url(termo: str):
+    """1) YouTube via yt-dlp (versao completa > 2 min, IPv4 forcado)."""
+    cmd_ytdlp = [
+        "yt-dlp",
+        "--no-playlist",
+        "--force-ipv4",
+        "--no-warnings",
+        "--extractor-args", "youtube:player_client=android,ios",
+        "--match-filter", "duration > 120 & duration < 900",
+        "-f", "bestaudio[ext=m4a]/bestaudio/best",
+        "--print", "%(title)s\n%(url)s",
+        f"ytsearch3:{termo} official audio",
+    ]
+    try:
+        resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=35)
+        linhas = [l.strip() for l in resultado.stdout.strip().splitlines() if l.strip()]
+        for i in range(0, len(linhas) - 1, 2):
+            titulo = linhas[i]
+            url = linhas[i + 1]
+            if url.startswith("http") and not eh_versao_ruim(titulo, termo):
+                return titulo, url
+    except subprocess.TimeoutExpired:
+        print(f"[YOUTUBE] Timeout para: {termo}")
+    except Exception as e:
+        print(f"[YOUTUBE] Erro: {e}")
+    return None
+
+
+def descriptografar_url_jiosaavn(enc_url: str) -> str:
+    """Descriptografa a URL de audio da CDN do JioSaavn (DES-ECB)."""
+    cipher = des(b"38346591", ECB, b"\x00" * 8, pad=None, padmode=PAD_PKCS5)
+    enc_bytes = base64.b64decode(enc_url.strip())
+    dec_url = cipher.decrypt(enc_bytes).decode("utf-8")
+    return dec_url.replace("_96.mp4", "_160.mp4").replace("_320.mp4", "_160.mp4")
+
+
+def buscar_jiosaavn(termo: str):
+    """2) JioSaavn (API aberta, rapida e boa para catalogo gringo original)."""
+    try:
+        url = "https://www.jiosaavn.com/api.php"
+        params = {
+            "__call": "search.getResults",
+            "q": termo,
+            "p": 1,
+            "n": 5,
+            "_format": "json",
+            "_marker": 0,
+            "api_version": 4,
+            "ctx": "web6dot0",
+        }
+        headers = {"User-Agent": "Mozilla/5.0"}
+        r = requests.get(url, params=params, headers=headers, timeout=8)
+        if not r.ok:
+            return None
+
+        results = r.json().get("results") or []
+        for item in results:
+            titulo = item.get("title") or termo
+            more = item.get("more_info") or {}
+            enc_url = more.get("encrypted_media_url")
+            duracao = int(more.get("duration") or 0)
+            if enc_url and duracao >= 120 and not eh_versao_ruim(titulo, termo):
+                audio_url = descriptografar_url_jiosaavn(enc_url)
+                return titulo, audio_url
+    except Exception as e:
+        print(f"[JIOSAAVN] Erro: {e}")
+    return None
+
+
 def buscar_soundcloud_completo(termo: str):
-    """Fallback via SoundCloud filtrando musicas completas e sem remix."""
+    """3) SoundCloud via yt-dlp (filtrando musicas completas > 2 min e sem remix)."""
     cmd = [
         "yt-dlp",
         "--ignore-errors",
@@ -94,7 +168,6 @@ def buscar_soundcloud_completo(termo: str):
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
         linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
-        # Le em pares: titulo, url
         for i in range(0, len(linhas) - 1, 2):
             titulo = linhas[i]
             url = linhas[i + 1]
@@ -105,52 +178,55 @@ def buscar_soundcloud_completo(termo: str):
     return None
 
 
+def buscar_audius(termo: str):
+    """4) Audius (ultimo fallback, tambem filtrado > 2 min e sem remix)."""
+    try:
+        r = requests.get(
+            "https://discoveryprovider.audius.co/v1/tracks/search",
+            params={"query": termo, "app_name": "ESP32Jarvis", "limit": 5},
+            timeout=8,
+        )
+        if r.ok:
+            items = r.json().get("data") or []
+            for faixa in items:
+                duracao = int(faixa.get("duration") or 0)
+                titulo = f"{faixa.get('user', {}).get('name', '')} - {faixa.get('title', termo)}"
+                track_id = faixa.get("id")
+                if track_id and duracao >= 120 and not eh_versao_ruim(titulo, termo):
+                    stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{track_id}/stream?app_name=ESP32Jarvis"
+                    return titulo, stream_url
+    except Exception as e:
+        print(f"[AUDIUS] Erro: {e}")
+    return None
+
+
 # ==========================================
 # 3. STREAM EM TEMPO REAL (/tocar) PARA O ESP32-S3
 # ==========================================
 @app.get("/tocar")
 def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman")):
-    audio_url = ""
+    fontes = [
+        ("youtube", buscar_youtube_url),
+        ("jiosaavn", buscar_jiosaavn),
+        ("soundcloud", buscar_soundcloud_completo),
+        ("audius", buscar_audius),
+    ]
+
     fonte = ""
     titulo_encontrado = q
+    audio_url = ""
 
-    # 1. Tenta YouTube primeiro (versao completa > 2 min, IPv4 forcado)
-    cmd_ytdlp = [
-        "yt-dlp",
-        "--no-playlist",
-        "--force-ipv4",
-        "--no-warnings",
-        "--extractor-args", "youtube:player_client=android,ios",
-        "--match-filter", "duration > 120 & duration < 900",
-        "-f", "bestaudio[ext=m4a]/bestaudio/best",
-        "--print", "%(title)s\n%(url)s",
-        f"ytsearch3:{q} official audio",
-    ]
-    try:
-        resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=35)
-        linhas = [l.strip() for l in resultado.stdout.strip().splitlines() if l.strip()]
-        for i in range(0, len(linhas) - 1, 2):
-            if linhas[i + 1].startswith("http") and not eh_versao_ruim(linhas[i], q):
-                titulo_encontrado = linhas[i]
-                audio_url = linhas[i + 1]
-                fonte = "youtube"
-                break
-    except subprocess.TimeoutExpired:
-        print(f"[TOCAR] YouTube deu timeout para: {q}")
-    except Exception as e:
-        print(f"[TOCAR] Erro YouTube: {e}")
-
-    # 2. Fallback direto para SoundCloud (pulando o Audius que so tem remix!)
-    if not audio_url:
-        sc = buscar_soundcloud_completo(q)
-        if sc:
-            titulo_encontrado, audio_url = sc
-            fonte = "soundcloud"
+    for nome_fonte, func_busca in fontes:
+        res = func_busca(q)
+        if res:
+            titulo_encontrado, audio_url = res
+            fonte = nome_fonte
+            break
 
     if not audio_url:
         return JSONResponse(
             status_code=404,
-            content={"erro": "Musica original completa nao encontrada"},
+            content={"erro": "Musica original completa nao encontrada em nenhuma fonte"},
         )
 
     print(f"[TOCAR] Fonte={fonte} | Titulo={titulo_encontrado}")
@@ -188,6 +264,7 @@ def tocar_musica(q: str = Query(..., description="Ex: Metallica - Enter Sandman"
     }
     return StreamingResponse(gerar_stream(), media_type="audio/mpeg", headers=headers)
 
+
 # ==========================================
 # 4. CACHE / DOWNLOAD MP3 COMPLETO (/music/play e /music/stream.mp3)
 # ==========================================
@@ -204,32 +281,6 @@ def limpar_cache_tmp(manter_arquivo: str = ""):
                     pass
     except Exception:
         pass
-
-
-def baixar_youtube_completo(termo: str, destino_mp3: str):
-    template_saida = destino_mp3.replace(".mp3", ".%(ext)s")
-    cmd = [
-        "yt-dlp",
-        "--ignore-errors",
-        "--no-warnings",
-        "--no-playlist",
-        "--force-ipv4",
-        "--extractor-args", "youtube:player_client=android,ios",
-        "--match-filter", "duration > 60 & duration < 900",
-        "-f", "bestaudio/best",
-        "-x",
-        "--audio-format", "mp3",
-        "--audio-quality", "128K",
-        "--print", "after_move:%(title)s",
-        "-o", template_saida,
-        f"ytsearch3:{termo} audio",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
-    if os.path.exists(destino_mp3) and os.path.getsize(destino_mp3) > 50000:
-        linhas = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
-        titulo = linhas[0] if linhas else termo
-        return titulo
-    return None
 
 
 def converter_url_para_mp3(audio_url: str, destino_mp3: str) -> bool:
@@ -260,15 +311,13 @@ def preparar_faixa_mp3(termo: str):
 
     limpar_cache_tmp(manter_arquivo=destino_mp3)
 
-    titulo_yt = baixar_youtube_completo(termo, destino_mp3)
-    if titulo_yt:
-        return titulo_yt, destino_mp3
-
-    fallback = buscar_audius(termo) or buscar_soundcloud_completo(termo)
-    if fallback:
-        titulo, stream_url = fallback
-        if converter_url_para_mp3(stream_url, destino_mp3):
-            return titulo, destino_mp3
+    fontes = [buscar_youtube_url, buscar_jiosaavn, buscar_soundcloud_completo, buscar_audius]
+    for func_busca in fontes:
+        res = func_busca(termo)
+        if res:
+            titulo, stream_url = res
+            if converter_url_para_mp3(stream_url, destino_mp3):
+                return titulo, destino_mp3
 
     return None
 
