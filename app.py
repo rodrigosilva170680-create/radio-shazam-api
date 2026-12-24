@@ -194,7 +194,7 @@ def coletar_jiosaavn(termo: str):
 
 
 def coletar_youtube(termo: str):
-    """Retorna lista de (fonte, artista, titulo, url) do YouTube (timeout curto 12s)."""
+    """Retorna lista de (fonte, artista, titulo, url) do YouTube (timeout 25s)."""
     candidatos = []
     cmd_ytdlp = [
         "yt-dlp",
@@ -208,14 +208,14 @@ def coletar_youtube(termo: str):
         f"ytsearch4:{termo} official audio",
     ]
     try:
-        resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=12)
+        resultado = subprocess.run(cmd_ytdlp, capture_output=True, text=True, timeout=25)
         linhas = [l.strip() for l in resultado.stdout.strip().splitlines() if l.strip()]
         for i in range(0, len(linhas) - 2, 3):
             artista, titulo, url = linhas[i], linhas[i + 1], linhas[i + 2]
             if url.startswith("http") and not eh_versao_ruim(titulo, termo):
                 candidatos.append(("youtube", artista, titulo, url))
     except subprocess.TimeoutExpired:
-        print(f"[YOUTUBE] Timeout (12s) para: {termo}")
+        print(f"[YOUTUBE] Timeout (25s) para: {termo}")
     except Exception as e:
         print(f"[YOUTUBE] Erro: {e}")
     return candidatos
